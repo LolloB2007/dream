@@ -31,7 +31,11 @@ Exit code 0 on success, non-zero on failure.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -169,3 +173,84 @@ def write_spec(spec: dict, path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(spec, indent=2))
     return path
+
+
+class WorkerLauncher(ImageWorker):
+    """The real worker: spawns the MFlux worker in its own process.
+
+    Each image runs in a separate subprocess (the MFlux Python from ``.env``),
+    which exits when the image is done — that is how its memory is freed
+    (brief step 5). The launcher writes the spec to a temp JSON file, spawns
+    ``<python> <mflux_worker.py> <spec>``, reads the worker's JSON-line
+    progress from stdout, and confirms the process is gone before returning.
+    """
+
+    def __init__(self, python_path: str, worker_script: Path | None = None):
+        super().__init__()
+        self.python_path = python_path
+        self.worker_script = Path(worker_script) if worker_script else (
+            Path(__file__).parent / "mflux_worker.py"
+        )
+        self._proc: subprocess.Popen | None = None
+
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    def request_cancel(self) -> None:
+        # Signal the subprocess too, so a mid-image cancel actually stops it.
+        super().request_cancel()
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+            except Exception:
+                pass
+
+    def run(self, spec: dict) -> WorkerResult:
+        fd, spec_path = tempfile.mkstemp(suffix=".json", prefix="dream-spec-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(spec, f)
+            self._proc = subprocess.Popen(
+                [self.python_path, str(self.worker_script), spec_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            result = WorkerResult()
+            steps_seen = 0
+            # Read the worker's JSON-line events until it closes stdout (exit).
+            for line in self._proc.stdout:  # type: ignore[union-attr]
+                event = WorkerEvent.from_json(line)
+                if event is None:
+                    continue
+                if event.type == "progress":
+                    steps_seen = event.step
+                elif event.type == "done":
+                    result.done = True
+                    result.path = event.path
+                    result.peak_memory_gb = event.peak_memory_gb
+                elif event.type == "error":
+                    result.error = event.message
+            exit_code = self._proc.wait()
+            # Confirm the process is gone before the engine starts the next one.
+            self.confirm_gone(self._proc)
+            if result.done:
+                pass
+            elif result.error:
+                pass
+            elif self._cancel.is_set():
+                result.cancelled = True
+            elif exit_code != 0:
+                result.error = f"worker exited with code {exit_code}"
+            elif exit_code == 0:
+                # Exited cleanly but never reported a done event: not success.
+                result.error = "worker exited without reporting done"
+            result.steps_seen = steps_seen
+            return result
+        finally:
+            try:
+                os.unlink(spec_path)
+            except OSError:
+                pass
+            self._proc = None
