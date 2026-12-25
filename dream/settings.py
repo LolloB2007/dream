@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+
+from dream.models import Mode
 
 
 class SettingsError(Exception):
@@ -26,17 +28,6 @@ class SettingsError(Exception):
     Messages name the missing keys but never their values, so secrets cannot
     leak through an error message.
     """
-
-
-@dataclass
-class Mode:
-    """One generation mode (draft, final, or a user-added one)."""
-
-    name: str
-    steps: int
-    guidance: float
-    turbo_adapter: bool
-    negative_prompt: str
 
 
 @dataclass

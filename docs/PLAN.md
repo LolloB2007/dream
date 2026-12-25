@@ -451,8 +451,8 @@ Each step tested and committed on `feat/dream`.
 
 1. [x] Project skeleton: pyproject, .gitignore, .env.example, config.toml,
        LICENSE, package stub. (uv env synced: mcp 2.4.1, httpx 0.29 for tests.)
-2. [ ] Settings (`.env` + `config.toml` loader) + tests.
-3. [ ] Storage (SQLite) + queue + tests.
+2. [x] Settings (`.env` + `config.toml` loader) + tests. (8 tests pass.)
+3. [x] Storage (SQLite) + queue + tests. (models.py, storage.py, engine.py queue lifecycle; 31 new tests, suite now 39 passing. Processing thread + memory orchestration land in step 4.)
 4. [ ] Memory handling (omlx client + engine orchestration) + fake oMLX + tests.
 5. [ ] Worker (launcher + mflux_worker + fake worker) + tests.
 6. [ ] Prompt writer + tests.
