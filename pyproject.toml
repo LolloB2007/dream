@@ -11,13 +11,16 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.27",
     "mcp>=1.0",
+    # httpx: the one extra dependency. JSON HTTP to oMLX (status/unload/load/
+    # chat) and to Dream's own API from the CLI and MCP server. It is the
+    # standard HTTP client in the FastAPI ecosystem and a transitive dep of
+    # FastAPI's TestClient, which the tests already use.
+    "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
-    # httpx is required by FastAPI's TestClient, which the API tests use.
-    "httpx>=0.27",
 ]
 
 [project.scripts]

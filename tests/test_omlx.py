@@ -1,0 +1,101 @@
+"""Tests for the oMLX client, run against the fake oMLX server.
+
+These never touch a real oMLX server; everything goes to ``FakeOmlx``.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from dream.omlx import OmlxClient, OmlxUnsupported
+from fake_omlx import FakeOmlx
+
+
+@pytest.fixture
+def fake():
+    f = FakeOmlx()
+    f.start()
+    yield f
+    f.stop()
+
+
+@pytest.fixture
+def client(fake):
+    c = OmlxClient(fake.base_url)
+    yield c
+    c.close()
+
+
+def test_loaded_model_ids(client, fake):
+    fake.set_loaded(["qwen", "llama"])
+    assert sorted(client.loaded_model_ids()) == ["llama", "qwen"]
+
+
+def test_is_loaded(client, fake):
+    fake.set_loaded(["qwen"])
+    assert client.is_loaded("qwen") is True
+    assert client.is_loaded("nope") is False
+
+
+def test_active_and_waiting_requests(client, fake):
+    fake.active_requests = 3
+    fake.waiting_requests = 1
+    assert client.active_requests() == 3
+    assert client.waiting_requests() == 1
+
+
+def test_unload_removes_model(client, fake):
+    fake.set_loaded(["qwen"])
+    client.unload("qwen")
+    assert client.is_loaded("qwen") is False
+    assert fake.unload_count("qwen") == 1
+
+
+def test_load_adds_model(client, fake):
+    client.load("qwen")
+    assert client.is_loaded("qwen") is True
+    assert fake.load_count("qwen") == 1
+
+
+def test_stubborn_unload_keeps_model_loaded(client, fake):
+    # oMLX reports success but the model stays resident.
+    fake.stubborn_unload = True
+    fake.set_loaded(["qwen"])
+    client.unload("qwen")
+    assert client.is_loaded("qwen") is True
+
+
+def test_missing_memory_endpoints_raise_unsupported(fake):
+    fake.no_memory_endpoints = True
+    fake.set_loaded(["qwen"])
+    c = OmlxClient(fake.base_url)
+    try:
+        with pytest.raises(OmlxUnsupported):
+            c.unload("qwen")
+        with pytest.raises(OmlxUnsupported):
+            c.load("qwen")
+        # The refused calls left oMLX state untouched.
+        assert fake.loaded_snapshot() == ["qwen"]
+        assert fake.unload_calls == []
+        assert fake.load_calls == []
+    finally:
+        c.close()
+
+
+def test_chat_returns_content(client, fake):
+    fake.chat_response = "hello world"
+    out = client.chat([{"role": "user", "content": "write a prompt"}])
+    assert out == "hello world"
+    assert len(fake.chat_requests) == 1
+
+
+def test_client_sends_bearer_credential(fake):
+    # The credential is sent as a Bearer token; the fake records the scheme
+    # only, never the value.
+    c = OmlxClient(fake.base_url, "a-test-credential")
+    try:
+        fake.set_loaded(["qwen"])
+        assert c.loaded_model_ids() == ["qwen"]
+        assert fake.auth_schemes == ["Bearer"]
+    finally:
+        c.close()

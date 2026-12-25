@@ -1,0 +1,136 @@
+"""HTTP client for the oMLX server.
+
+Dream talks to oMLX over its HTTP API to:
+
+* read which models are loaded and how many requests are active
+  (``GET /api/status``, ``GET /v1/models/status``),
+* unload and reload models around image generation
+  (``POST /v1/models/{id}/unload`` and ``.../load``),
+* write prompts through the chat endpoint (``POST /v1/chat/completions``).
+
+The API key is sent only as a Bearer token and is never logged or echoed.
+
+Findings that shaped this client live in ``docs/OMLX-NOTES.md``: oMLX exposes
+no per-model active-request count, so quiescence is judged from the
+server-wide ``active_requests``; and unloading a busy model aborts its
+in-flight requests, which is why Dream waits before unloading.
+"""
+
+from __future__ import annotations
+
+import httpx
+
+# Status codes that mean "this server does not implement the endpoint".
+_MISSING = {404, 405, 501}
+
+
+class OmlxError(Exception):
+    """An oMLX request failed unexpectedly."""
+
+
+class OmlxUnsupported(OmlxError):
+    """The oMLX server lacks this endpoint (e.g. no load/unload support).
+
+    Memory management degrades to a no-op in this case, but prompt writing
+    (chat) still works.
+    """
+
+
+class OmlxClient:
+    """Synchronous JSON client for one oMLX server."""
+
+    def __init__(self, base_url: str, api_key: str = "", timeout: float = 60.0):
+        self.base_url = base_url.rstrip("/")
+        # The credential is folded straight into the client's headers and not
+        # kept as a separate attribute, so it can never be logged or echoed.
+        headers: dict[str, str] = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        self._client = httpx.Client(base_url=self.base_url, headers=headers, timeout=timeout)
+
+    def close(self) -> None:
+        self._client.close()
+
+    # -- internals ---------------------------------------------------------
+
+    def _json(self, method: str, path: str, *, allow_missing: bool = False, **kwargs) -> object:
+        try:
+            resp = self._client.request(method, path, **kwargs)
+        except httpx.HTTPError as exc:
+            # The message names the path only; it never carries the key.
+            raise OmlxError(f"oMLX request {method} {path} failed: {exc.__class__.__name__}") from exc
+        if resp.status_code in _MISSING:
+            if allow_missing:
+                raise OmlxUnsupported(f"oMLX does not support {method} {path}")
+            raise OmlxError(f"oMLX endpoint {path} is missing (HTTP {resp.status_code})")
+        if resp.is_error:
+            raise OmlxError(f"oMLX {method} {path} failed with HTTP {resp.status_code}")
+        return resp.json()
+
+    # -- status ------------------------------------------------------------
+
+    def get_status(self) -> dict:
+        data = self._json("GET", "/api/status")
+        return data if isinstance(data, dict) else {}
+
+    def active_requests(self) -> int:
+        return int(self.get_status().get("active_requests", 0) or 0)
+
+    def waiting_requests(self) -> int:
+        return int(self.get_status().get("waiting_requests", 0) or 0)
+
+    def models_status(self) -> list[dict]:
+        data = self._json("GET", "/v1/models/status")
+        # oMLX returns {"models": [...]}; tolerate a bare list too.
+        if isinstance(data, dict):
+            models = data.get("models", [])
+        else:
+            models = data
+        return [m for m in models if isinstance(m, dict)]
+
+    def loaded_model_ids(self) -> list[str]:
+        """Ids of models oMLX currently reports as loaded."""
+        return [m["id"] for m in self.models_status() if m.get("loaded") and m.get("id")]
+
+    def is_loaded(self, model_id: str) -> bool:
+        for m in self.models_status():
+            if m.get("id") == model_id:
+                return bool(m.get("loaded"))
+        return False
+
+    # -- load / unload -----------------------------------------------------
+
+    def unload(self, model_id: str) -> None:
+        """Ask oMLX to unload a model.
+
+        Raises :class:`OmlxUnsupported` if the server has no unload endpoint.
+        The caller confirms the model is actually gone via :meth:`is_loaded`.
+        """
+        self._json("POST", f"/v1/models/{model_id}/unload", allow_missing=True)
+
+    def load(self, model_id: str) -> None:
+        """Ask oMLX to load a model.
+
+        Raises :class:`OmlxUnsupported` if the server has no load endpoint.
+        """
+        self._json("POST", f"/v1/models/{model_id}/load", allow_missing=True)
+
+    # -- chat (used by the prompt writer) ---------------------------------
+
+    def chat(
+        self,
+        messages: list[dict],
+        model: str = "",
+        temperature: float = 0.6,
+        max_tokens: int | None = None,
+    ) -> str:
+        payload: dict = {"messages": messages, "temperature": temperature}
+        if model:
+            payload["model"] = model
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
+        data = self._json("POST", "/v1/chat/completions", json=payload)
+        try:
+            return data["choices"][0]["message"]["content"]  # type: ignore[index]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise OmlxError("unexpected chat response shape") from exc
