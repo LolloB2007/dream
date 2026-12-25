@@ -1,0 +1,89 @@
+"""Prompt writer — turns a plain-language description into an image prompt.
+
+The old dream-tui produced seven short tag lists, banned text in images and
+warned at 75 tokens. This model wants the opposite, so the system prompts here
+ask for the opposite: one flowing English description, concrete, up to about
+150 words, with any lettering in quotation marks exactly as it should appear.
+The writer follows the user's request and adds no people or objects they did
+not ask for.
+
+It talks to the local LLM through :class:`dream.omlx.OmlxClient` (the oMLX
+chat endpoint). A job that already carries a finished prompt skips this
+entirely; when Hermes calls Dream it sends a finished prompt.
+"""
+
+from __future__ import annotations
+
+from dream.omlx import OmlxClient, OmlxError
+
+# The default system prompts. Both can be overridden in config.toml
+# ([prompt_writer] write_system_prompt / edit_system_prompt).
+DEFAULT_WRITE_SYSTEM = (
+    "You write prompts for a text-to-image model. Turn the user's "
+    "plain-language description into ONE flowing English description of the "
+    "image — concrete and specific, up to about 150 words. Follow exactly what "
+    "they asked for; do not add people, objects or details they did not "
+    "mention. This model can render lettering: if the user wants text inside "
+    "the image, put it in quotation marks exactly as it should appear. Reply "
+    "with only the prompt — no title, no explanation, no lists, no quotes "
+    "around the whole thing."
+)
+
+DEFAULT_EDIT_SYSTEM = (
+    "You edit an existing text-to-image prompt. You are given the current "
+    "prompt and an instruction. Produce a new prompt that applies the "
+    "instruction while keeping everything else the same — ONE flowing English "
+    "description, concrete, up to about 150 words. Lettering stays in "
+    "quotation marks exactly as it should appear. Do not add people or objects "
+    "the user did not ask for. Reply with only the new prompt."
+)
+
+
+class PromptWriter:
+    """Writes and edits image prompts via the local LLM."""
+
+    def __init__(self, omlx: OmlxClient, settings):
+        self.omlx = omlx
+        self.settings = settings
+
+    def write(self, description: str) -> str:
+        """Write an image prompt from a plain-language description."""
+        if not description or not description.strip():
+            raise ValueError("cannot write a prompt from an empty description")
+        pw = self.settings.prompt_writer
+        system = pw.write_system_prompt or DEFAULT_WRITE_SYSTEM
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": description},
+        ]
+        return self._chat(messages, pw.temperature)
+
+    def edit(self, base_prompt: str, instruction: str) -> str:
+        """Edit an existing prompt given an instruction (the "Change" feature).
+
+        Experimental: nobody has verified that reusing the seed keeps the
+        picture similar with this model.
+        """
+        if not base_prompt or not base_prompt.strip():
+            raise ValueError("cannot edit an empty prompt")
+        if not instruction or not instruction.strip():
+            raise ValueError("cannot edit without an instruction")
+        pw = self.settings.prompt_writer
+        system = pw.edit_system_prompt or DEFAULT_EDIT_SYSTEM
+        user = f"Current prompt:\n{base_prompt}\n\nInstruction: {instruction}"
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+        return self._chat(messages, pw.temperature)
+
+    def _chat(self, messages: list[dict], temperature: float) -> str:
+        try:
+            reply = self.omlx.chat(
+                messages,
+                model=self.settings.omlx_model,
+                temperature=temperature,
+            )
+        except OmlxError as exc:
+            raise OmlxError(f"prompt writing failed: {exc}") from exc
+        return reply.strip()

@@ -89,6 +89,7 @@ class DreamEngine:
         store: JobStore | None = None,
         omlx=None,
         worker=None,
+        prompt_writer=None,
     ):
         self.settings = settings
         self.store = store or JobStore(settings.state_dir / "dream.db")
@@ -98,6 +99,7 @@ class DreamEngine:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.omlx = omlx
         self.worker = worker
+        self.prompt_writer = prompt_writer
         self._queue: deque[str] = deque()
         # A Condition (not a plain Lock) so the processing thread can wait for
         # queued work and be notified on submit. ``with self._lock`` still works.
@@ -310,7 +312,7 @@ class DreamEngine:
         fail_reason = ""
         memory_on = self.settings.memory.enabled and self.omlx is not None
         if memory_on:
-            recorded, fail_reason = self._begin_run()
+            recorded, fail_reason = self._begin_run(first_job_id)
         if fail_reason:
             # Memory setup failed (quiescence timeout, or unload did not take).
             # Fail the queued jobs; still run the restore so state is clean.
@@ -335,7 +337,7 @@ class DreamEngine:
 
     # --- memory orchestration ---
 
-    def _begin_run(self) -> tuple[list[str], str]:
+    def _begin_run(self, first_job_id: str) -> tuple[list[str], str]:
         """Record loaded models, write state, wait for quiescence, unload.
 
         Returns ``(recorded_models, fail_reason)``. ``fail_reason`` is empty on
@@ -349,6 +351,10 @@ class DreamEngine:
         # Write the recorded list to disk BEFORE unloading, so a killed Dream
         # restores them at the next start (brief step 7).
         self._write_state(recorded, run_active=True)
+        # Write prompts for queued jobs while the LLM is still loaded (brief
+        # step 6: "write it before unloading where possible"). A job whose
+        # prompt cannot be written is failed individually; the run continues.
+        self._write_prompts(first_job_id)
         if not self._wait_for_quiescence():
             return recorded, "no idle window: oMLX never went quiet in time"
         # Unload each recorded model. A server without unload endpoints degrades
@@ -364,6 +370,36 @@ class DreamEngine:
         if not self._confirm_unloaded(recorded):
             return recorded, "model did not unload"
         return recorded, ""
+
+    def _write_prompts(self, first_job_id: str) -> None:
+        """Write prompts for queued jobs that need them, before unloading.
+
+        A description job gets its prompt written by the LLM; a change job
+        edits its source prompt. Jobs that already carry a finished prompt are
+        left alone. A job whose prompt cannot be written is failed
+        individually; the run continues with the rest.
+        """
+        if self.prompt_writer is None:
+            return
+        with self._lock:
+            # The first job was popped from the queue by _wait_for_job, so it
+            # is no longer in self._queue; include it explicitly.
+            job_ids = [first_job_id] + list(self._queue)
+        for job_id in job_ids:
+            job = self.store.get(job_id)
+            if job is None or job.state.is_terminal or job.prompt:
+                continue
+            try:
+                if job.edit_base_prompt:
+                    job.prompt = self.prompt_writer.edit(
+                        job.edit_base_prompt, job.edit_instruction
+                    )
+                else:
+                    job.prompt = self.prompt_writer.write(job.description)
+                job.updated_at = time.time()
+                self.store.update(job)
+            except Exception as exc:  # noqa: BLE001 - fail the job, keep the run
+                self._fail_job(job_id, f"prompt writing failed: {exc}")
 
     def _end_run(self, recorded: list[str]) -> None:
         """Restore exactly the recorded models (once) and clear state.json.
