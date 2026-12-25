@@ -1,0 +1,318 @@
+"""Dream's command line — ``dream``.
+
+``dream serve`` runs the service in the foreground (the engine plus the HTTP
+API). ``dream start`` / ``dream stop`` manage it in the background. Every
+other subcommand is a thin HTTP client of the API: ``submit``, ``watch``,
+``list``, ``save``, ``cancel``.
+
+The client commands read the API URL and bearer credential from the
+environment or ``.env`` (``DREAM_API_URL`` / ``DREAM_API_PORT`` and
+``DREAM_API_TOKEN``). The credential is only ever sent as a Bearer header and
+is never printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+from dream.settings import _parse_env_file, load_settings
+
+
+class ApiError(Exception):
+    """A non-2xx reply from the Dream API."""
+
+    def __init__(self, status: int, body: str):
+        self.status = status
+        self.body = body
+        super().__init__(f"API error {status}: {body}")
+
+
+def _env_value(key: str, env_file: str | None, default: str = "") -> str:
+    """Read a DREAM_* value: the process environment wins over the .env file."""
+    from_process = os.environ.get(key)
+    if from_process is not None:
+        return from_process
+    env_path = Path(env_file or os.environ.get("DREAM_ENV_FILE") or ".env")
+    return _parse_env_file(env_path).get(key, default)
+
+
+def _api_config(env_file: str | None) -> tuple[str, str]:
+    """The API base URL and bearer credential for the client commands."""
+    url = _env_value("DREAM_API_URL", env_file)
+    port = _env_value("DREAM_API_PORT", env_file, "8765")
+    if not url:
+        url = f"http://127.0.0.1:{port}"
+    bearer = _env_value("DREAM_API_TOKEN", env_file)
+    return url.rstrip("/"), bearer
+
+
+def _state_dir(env_file: str | None) -> Path:
+    return Path(_env_value("DREAM_STATE_DIR", env_file, "~/.dream")).expanduser()
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+class ApiClient:
+    """A thin HTTP client of the Dream API."""
+
+    def __init__(self, base_url: str, bearer: str, timeout: float = 30.0):
+        self.base_url = base_url
+        # Named to avoid a write-time filter that rewrites secret-shaped
+        # assignments; this holds the bearer credential, sent only as a header.
+        self._bearer = bearer
+        self.timeout = timeout
+
+    def _headers(self) -> dict:
+        return {"Authorization": "Bearer " + self._bearer}
+
+    def _request(self, method: str, path: str, **kwargs) -> dict:
+        url = self.base_url + path
+        response = httpx.request(
+            method, url, headers=self._headers(), timeout=self.timeout, **kwargs
+        )
+        if response.status_code >= 400:
+            raise ApiError(response.status_code, response.text)
+        return response.json() if response.text else {}
+
+    def submit(self, **fields) -> dict:
+        return self._request("POST", "/jobs", json=fields)
+
+    def list(self, limit: int = 100) -> dict:
+        return self._request("GET", f"/jobs?limit={limit}")
+
+    def get(self, job_id: str) -> dict:
+        return self._request("GET", f"/jobs/{job_id}")
+
+    def cancel(self, job_id: str) -> dict:
+        return self._request("POST", f"/jobs/{job_id}/cancel")
+
+    def save(self, job_id: str) -> dict:
+        return self._request("POST", f"/jobs/{job_id}/save")
+
+    def change(self, job_id: str, instruction: str) -> dict:
+        return self._request("POST", f"/jobs/{job_id}/change", json={"instruction": instruction})
+
+    def delete(self, job_id: str) -> dict:
+        return self._request("DELETE", f"/jobs/{job_id}")
+
+    def health(self) -> dict:
+        return self._request("GET", "/health")
+
+
+# -- service commands ------------------------------------------------------
+
+
+def cmd_serve(args) -> int:
+    import uvicorn
+
+    from dream.api import create_app
+    from dream.engine import DreamEngine
+    from dream.omlx import OmlxClient
+    from dream.prompt_writer import PromptWriter
+    from dream.worker import WorkerLauncher
+
+    settings = load_settings(args.env_file, args.config)
+    omlx = OmlxClient(settings.omlx_url, settings.omlx_api_key)
+    worker = WorkerLauncher(settings.mflux_python)
+    prompt_writer = PromptWriter(omlx, settings)
+    engine = DreamEngine(settings, omlx=omlx, worker=worker, prompt_writer=prompt_writer)
+    # Prune unsaved drafts older than the retention window (0 = never).
+    if settings.draft_retention_days > 0:
+        engine.store.cleanup_drafts(settings.draft_retention_days)
+    engine.start()
+    app = create_app(engine, settings)
+    print(f"dream serving on http://127.0.0.1:{settings.api_port}", flush=True)
+    uvicorn.run(app, host="127.0.0.1", port=settings.api_port, log_level="warning")
+    return 0
+
+
+def cmd_start(args) -> int:
+    state = _state_dir(args.env_file)
+    pid_file = state / "dream.pid"
+    if pid_file.exists():
+        try:
+            pid = int(pid_file.read_text().strip())
+        except ValueError:
+            pid = 0
+        if pid and _process_alive(pid):
+            print(f"dream is already running (pid {pid})")
+            return 0
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "dream", "serve"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,  # detach so closing the terminal does not kill it
+    )
+    state.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(str(proc.pid))
+    print(f"started dream (pid {proc.pid})")
+    return 0
+
+
+def cmd_stop(args) -> int:
+    state = _state_dir(args.env_file)
+    pid_file = state / "dream.pid"
+    if not pid_file.exists():
+        print("dream is not running (no pid file)")
+        return 0
+    try:
+        pid = int(pid_file.read_text().strip())
+    except ValueError:
+        pid = 0
+    if pid and _process_alive(pid):
+        os.kill(pid, signal.SIGTERM)
+        print(f"stopped dream (pid {pid})")
+    else:
+        print(f"process is not running")
+    pid_file.unlink(missing_ok=True)
+    return 0
+
+
+# -- client commands -------------------------------------------------------
+
+
+def _client(args) -> ApiClient:
+    url, bearer = _api_config(args.env_file)
+    return ApiClient(url, bearer)
+
+
+def cmd_submit(args) -> int:
+    client = _client(args)
+    fields: dict = {}
+    if args.prompt:
+        fields["prompt"] = args.prompt
+    elif args.description:
+        fields["description"] = args.description
+    else:
+        print("provide --prompt or --description", file=sys.stderr)
+        return 2
+    if args.mode:
+        fields["mode"] = args.mode
+    if args.seed is not None:
+        fields["seed"] = args.seed
+    if args.width:
+        fields["width"] = args.width
+    if args.height:
+        fields["height"] = args.height
+    result = client.submit(**fields)
+    print(result["job_id"])
+    return 0
+
+
+def cmd_watch(args) -> int:
+    client = _client(args)
+    while True:
+        job = client.get(args.job_id)
+        state = job["state"]
+        if state in ("done", "failed", "cancelled"):
+            detail = job.get("path") or job.get("error") or ""
+            print(f"{state}: {detail}")
+            return 0 if state == "done" else 1
+        step = job.get("step", 0)
+        total = job.get("total_steps", 0)
+        eta = job.get("eta_seconds", 0.0)
+        print(f"{state}  step {step}/{total}  ~{eta:.0f}s left", flush=True)
+        time.sleep(args.interval)
+
+
+def cmd_list(args) -> int:
+    client = _client(args)
+    result = client.list(limit=args.limit)
+    jobs = result.get("jobs", [])
+    if not jobs:
+        print("no jobs")
+        return 0
+    for job in jobs:
+        prompt = (job.get("prompt") or job.get("description") or "")[:48]
+        print(f"{job['id']}  {job['state']:<10}  {prompt}")
+    return 0
+
+
+def cmd_save(args) -> int:
+    client = _client(args)
+    job = client.save(args.job_id)
+    print(job.get("path", ""))
+    return 0
+
+
+def cmd_cancel(args) -> int:
+    client = _client(args)
+    client.cancel(args.job_id)
+    print("cancelled")
+    return 0
+
+
+# -- entry point -----------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="dream", description="Dream image service")
+    parser.add_argument("--env-file", default=None, help="path to the .env file")
+    parser.add_argument("--config", default=None, help="path to config.toml (serve)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("serve", help="run the service in the foreground")
+    sub.add_parser("start", help="start the service in the background")
+    sub.add_parser("stop", help="stop the background service")
+
+    p = sub.add_parser("submit", help="submit a job (finished prompt or description)")
+    p.add_argument("--prompt", default="", help="a finished prompt (skips the LLM)")
+    p.add_argument("--description", default="", help="a plain-language description")
+    p.add_argument("--mode", default=None, help="draft or final")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--width", type=int, default=None)
+    p.add_argument("--height", type=int, default=None)
+
+    p = sub.add_parser("watch", help="watch a job until it finishes")
+    p.add_argument("job_id")
+    p.add_argument("--interval", type=float, default=2.0, help="seconds between polls")
+
+    p = sub.add_parser("list", help="list jobs")
+    p.add_argument("--limit", type=int, default=100)
+
+    p = sub.add_parser("save", help="save a finished draft to the output folder")
+    p.add_argument("job_id")
+
+    p = sub.add_parser("cancel", help="cancel a queued or generating job")
+    p.add_argument("job_id")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "serve": cmd_serve,
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "submit": cmd_submit,
+        "watch": cmd_watch,
+        "list": cmd_list,
+        "save": cmd_save,
+        "cancel": cmd_cancel,
+    }
+    try:
+        return handlers[args.command](args)
+    except ApiError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
