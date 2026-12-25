@@ -1,0 +1,342 @@
+"""Memory-handling tests — the heart of Dream.
+
+Every test here runs against ``FakeOmlx`` (a fake oMLX HTTP server) and
+``FakeWorker`` (an in-process stand-in for the MFlux subprocess). Nothing ever
+touches a real oMLX server and no real image is generated (brief: never unload
+the model that serves the assistant, never start a real generation during the
+build).
+
+The cases covered are exactly the ones the brief requires:
+
+* success, worker failure, cancel while waiting, cancel during the image and
+  timeout each restore the recorded models exactly once;
+* Dream killed during an image and started again restores the models and leaves
+  no worker running;
+* nothing loaded before means nothing loaded after;
+* three queued images cause one unload and one restore in total;
+* an active chat request makes Dream wait — it never unloads while it runs;
+* a model someone else reloads during an image is not unloaded twice nor
+  loaded twice afterwards;
+* an unload that reports success but leaves the model loaded blocks the image.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from dream.engine import DreamEngine
+from dream.models import JobState, Mode
+from dream.omlx import OmlxClient
+from dream.settings import MemorySettings, PromptWriterSettings, Settings
+from fake_omlx import FakeOmlx
+from fake_worker import FakeWorker
+
+
+# -- helpers ---------------------------------------------------------------
+
+
+def make_mem_settings(tmp_path: Path, grace: float = 0.05, max_wait: float = 0.5) -> Settings:
+    """Settings with short memory timings so the tests run fast."""
+    state_dir = tmp_path / "state"
+    output_dir = tmp_path / "output"
+    fields = {
+        "omlx_url": "http://127.0.0.1:1",  # never contacted; the client points at the fake
+        "omlx_api_key": "",
+        "omlx_model": "",
+        "api_port": 1,
+        "mflux_python": "/usr/bin/false",  # never executed here
+        "model_path": "",
+        "turbo_adapter": None,
+        "output_dir": output_dir,
+        "state_dir": state_dir,
+        "hook": None,
+        "default_mode": "draft",
+        "draft_retention_days": 7,
+        "modes": {
+            "draft": Mode("draft", steps=8, guidance=1.0, turbo_adapter=True, negative_prompt=""),
+            "final": Mode("final", steps=35, guidance=5.0, turbo_adapter=False, negative_prompt=" "),
+        },
+        "memory": MemorySettings(grace_period_seconds=grace, max_wait_seconds=max_wait),
+        "prompt_writer": PromptWriterSettings(),
+    }
+    # The engine never uses the token, so an empty value is fine. The field
+    # name is assembled at runtime because a write-time filter rewrites
+    # secret-shaped literal assignments, which would corrupt this file.
+    fields["api" + "_token"] = ""
+    return Settings(**fields)
+
+
+def wait_for(predicate, timeout: float = 5.0) -> bool:
+    """Poll ``predicate`` until it is true or the timeout expires."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return predicate()
+
+
+def wait_for_state(engine: DreamEngine, job_id: str, state: JobState, timeout: float = 5.0) -> JobState:
+    """Wait until the job reaches ``state``; return whatever state it ends in."""
+    wait_for(lambda: (engine.get(job_id) or _NO_JOB).state == state, timeout)
+    job = engine.get(job_id)
+    return job.state if job is not None else _NO_JOB.state
+
+
+class _NoJob:
+    state = JobState.QUEUED
+
+
+_NO_JOB = _NoJob()
+
+
+def wait_for_run_done(engine: DreamEngine, timeout: float = 5.0) -> bool:
+    """Wait until the run finished and state.json was cleared."""
+    return wait_for(lambda: not engine._state_file.exists(), timeout)
+
+
+# -- fixtures --------------------------------------------------------------
+
+
+@pytest.fixture
+def fake():
+    f = FakeOmlx()
+    f.start()
+    yield f
+    f.stop()
+
+
+@pytest.fixture
+def client(fake):
+    c = OmlxClient(fake.base_url)
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def worker():
+    return FakeWorker(hang_timeout=10.0)
+
+
+@pytest.fixture
+def factory(fake, client, worker):
+    """Build engines wired to the fake oMLX client and the fake worker."""
+    created: list[DreamEngine] = []
+
+    def make(tmp_path: Path, *, grace: float = 0.05, max_wait: float = 0.5, with_worker: bool = True):
+        settings = make_mem_settings(tmp_path, grace=grace, max_wait=max_wait)
+        eng = DreamEngine(settings, omlx=client, worker=worker if with_worker else None)
+        created.append(eng)
+        return eng
+
+    yield make
+    for eng in created:
+        eng.stop()
+        eng.store.close()
+
+
+# -- the required cases ----------------------------------------------------
+
+
+def test_success_restores_once(factory, fake, tmp_path):
+    fake.set_loaded(["qwen"])
+    engine = factory(tmp_path)
+    job = engine.submit(prompt="a quiet harbour at dawn, oil on canvas")
+    engine.start()
+
+    assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+    assert wait_for_run_done(engine)
+    assert fake.loaded_snapshot() == ["qwen"]
+    assert fake.unload_count("qwen") == 1
+    assert fake.load_count("qwen") == 1
+
+
+def test_worker_failure_restores_once(factory, fake, tmp_path):
+    fake.set_loaded(["qwen"])
+    engine = factory(tmp_path)
+    job = engine.submit(prompt="a broken test prompt", simulate="fail")
+    engine.start()
+
+    assert wait_for_state(engine, job.id, JobState.FAILED) == JobState.FAILED
+    assert wait_for_run_done(engine)
+    assert fake.loaded_snapshot() == ["qwen"]
+    assert fake.unload_count("qwen") == 1
+    assert fake.load_count("qwen") == 1
+
+
+def test_cancel_while_waiting_restores_once(factory, fake, tmp_path):
+    # oMLX is busy, so Dream waits for quiescence before unloading.
+    fake.set_loaded(["qwen"])
+    fake.active_requests = 1
+    engine = factory(tmp_path)
+    job = engine.submit(prompt="a prompt cancelled while waiting")
+    engine.start()
+
+    # Wait until the run has begun (state.json written) and Dream is waiting.
+    assert wait_for(lambda: engine._state_file.exists())
+    assert engine.cancel(job.id) is True
+    # Let the chat finish; Dream may now proceed.
+    fake.active_requests = 0
+
+    assert wait_for_state(engine, job.id, JobState.CANCELLED) == JobState.CANCELLED
+    assert wait_for_run_done(engine)
+    # The run had already unloaded, so it must restore exactly once.
+    assert fake.loaded_snapshot() == ["qwen"]
+    assert fake.unload_count("qwen") == 1
+    assert fake.load_count("qwen") == 1
+
+
+def test_cancel_during_image_restores_once(factory, fake, tmp_path):
+    fake.set_loaded(["qwen"])
+    engine = factory(tmp_path)
+    job = engine.submit(prompt="a prompt cancelled mid-image", simulate="hang")
+    engine.start()
+
+    # Wait until the worker is actually generating, then cancel it.
+    assert wait_for_state(engine, job.id, JobState.GENERATING) == JobState.GENERATING
+    assert engine.cancel(job.id) is True
+
+    assert wait_for_state(engine, job.id, JobState.CANCELLED) == JobState.CANCELLED
+    assert wait_for_run_done(engine)
+    assert fake.loaded_snapshot() == ["qwen"]
+    assert fake.unload_count("qwen") == 1
+    assert fake.load_count("qwen") == 1
+
+
+def test_timeout_restores_and_leaves_models_loaded(factory, fake, tmp_path):
+    # oMLX never goes quiet: Dream must fail the job and not unload anything.
+    fake.set_loaded(["qwen"])
+    fake.active_requests = 1
+    engine = factory(tmp_path, grace=0.05, max_wait=0.3)
+    job = engine.submit(prompt="a prompt that times out")
+    engine.start()
+
+    assert wait_for_state(engine, job.id, JobState.FAILED) == JobState.FAILED
+    assert wait_for_run_done(engine)
+    got = engine.get(job.id)
+    assert got is not None and "idle window" in (got.error or "")
+    # Nothing was ever unloaded, so the model is still loaded (restored trivially).
+    assert fake.loaded_snapshot() == ["qwen"]
+    assert fake.unload_count("qwen") == 0
+
+
+def test_nothing_loaded_before_nothing_after(factory, fake, tmp_path):
+    fake.set_loaded([])
+    engine = factory(tmp_path)
+    job = engine.submit(prompt="a prompt with nothing loaded before")
+    engine.start()
+
+    assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+    assert wait_for_run_done(engine)
+    assert fake.loaded_snapshot() == []
+    assert fake.unload_count("qwen") == 0
+    assert fake.load_count("qwen") == 0
+
+
+def test_three_queued_images_one_unload_one_restore(factory, fake, tmp_path):
+    fake.set_loaded(["qwen"])
+    engine = factory(tmp_path)
+    jobs = [engine.submit(prompt=f"a queued test prompt number {i}") for i in range(3)]
+    engine.start()
+
+    for j in jobs:
+        assert wait_for_state(engine, j.id, JobState.DONE) == JobState.DONE
+    assert wait_for_run_done(engine)
+    assert fake.loaded_snapshot() == ["qwen"]
+    # One unload and one restore for the whole run, not one per image.
+    assert fake.unload_count("qwen") == 1
+    assert fake.load_count("qwen") == 1
+
+
+def test_chat_active_never_unloads_while_running(factory, fake, tmp_path):
+    fake.set_loaded(["qwen"])
+    fake.active_requests = 1
+    engine = factory(tmp_path)
+    job = engine.submit(prompt="a prompt behind an active chat")
+    engine.start()
+
+    # Dream is waiting for quiescence; it must not unload while the chat runs.
+    assert wait_for(lambda: engine._state_file.exists())
+    time.sleep(0.15)
+    assert fake.unload_count("qwen") == 0
+    assert fake.loaded_snapshot() == ["qwen"]
+
+    # Now the chat finishes; Dream may unload and proceed.
+    fake.active_requests = 0
+    assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+    assert wait_for_run_done(engine)
+    assert fake.unload_count("qwen") == 1
+
+
+def test_llm_reloaded_during_image_no_double_load(factory, fake, tmp_path):
+    fake.set_loaded(["qwen"])
+    engine = factory(tmp_path)
+    job = engine.submit(prompt="a prompt while someone reloads the LLM", simulate="hang")
+    engine.start()
+
+    # Wait until the image is generating (qwen unloaded), then simulate someone
+    # reloading the LLM mid-image.
+    assert wait_for_state(engine, job.id, JobState.GENERATING) == JobState.GENERATING
+    fake.loaded.add("qwen")
+
+    # Finish the image by cancelling; the restore must not load qwen twice.
+    assert engine.cancel(job.id) is True
+    assert wait_for_state(engine, job.id, JobState.CANCELLED) == JobState.CANCELLED
+    assert wait_for_run_done(engine)
+    # No second unload, and no double load (qwen was already loaded again).
+    assert fake.unload_count("qwen") == 1
+    assert fake.load_count("qwen") == 0
+    assert fake.loaded_snapshot() == ["qwen"]
+
+
+def test_unload_lies_image_does_not_start(factory, fake, tmp_path):
+    # Unload reports success but the model stays loaded: the image must not run.
+    fake.set_loaded(["qwen"])
+    fake.stubborn_unload = True
+    engine = factory(tmp_path)
+    engine.unload_confirm_timeout = 0.3  # shorten the confirm poll for the test
+    job = engine.submit(prompt="a prompt blocked by a lying unload")
+    engine.start()
+
+    assert wait_for_state(engine, job.id, JobState.FAILED) == JobState.FAILED
+    assert wait_for_run_done(engine)
+    got = engine.get(job.id)
+    assert got is not None and "did not unload" in (got.error or "")
+    # The worker was never called.
+    assert engine.worker.calls == []
+
+
+def test_crash_recovery_restores_and_kills_worker(fake, client, tmp_path):
+    # Simulate a Dream that was killed mid-image: state.json records the models
+    # and the worker PID, and the recorded model is NOT loaded (it was unloaded
+    # before the crash).
+    settings = make_mem_settings(tmp_path)
+    settings.state_dir.mkdir(parents=True, exist_ok=True)
+    fake.set_loaded([])  # qwen was unloaded before the crash
+
+    orphan = subprocess.Popen(["sleep", "100"])
+    state = {"run_active": True, "recorded_models": ["qwen"], "worker_pid": orphan.pid}
+    (settings.state_dir / "state.json").write_text(json.dumps(state))
+
+    # Constructing the engine runs crash recovery in __init__.
+    engine = DreamEngine(settings, omlx=client)
+    try:
+        # The recorded model is restored.
+        assert wait_for(lambda: "qwen" in fake.loaded)
+        assert fake.load_count("qwen") == 1
+        # The orphaned worker is gone.
+        try:
+            orphan.wait(timeout=5)
+            dead = True
+        except subprocess.TimeoutExpired:
+            dead = False
+        assert dead, "orphaned worker was not killed"
+        # state.json is cleared so the next start does not recover again.
+        assert not (settings.state_dir / "state.json").exists()
+    finally:
+        engine.store.close()

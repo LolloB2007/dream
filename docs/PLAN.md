@@ -453,7 +453,7 @@ Each step tested and committed on `feat/dream`.
        LICENSE, package stub. (uv env synced: mcp 2.4.1, httpx 0.29 for tests.)
 2. [x] Settings (`.env` + `config.toml` loader) + tests. (8 tests pass.)
 3. [x] Storage (SQLite) + queue + tests. (models.py, storage.py, engine.py queue lifecycle; 31 new tests, suite now 39 passing. Processing thread + memory orchestration land in step 4.)
-4. [ ] Memory handling (omlx client + engine orchestration) + fake oMLX + tests.
+4. [x] Memory handling (omlx client + engine orchestration) + fake oMLX + tests. (omlx client + FakeOmlx in cc8e121; engine processing thread, run bookkeeping, quiescence wait, unload-confirm, crash recovery + 11 memory tests. Suite now 59 passing.)
 5. [ ] Worker (launcher + mflux_worker + fake worker) + tests.
 6. [ ] Prompt writer + tests.
 7. [ ] HTTP API + auth + tests.

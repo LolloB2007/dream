@@ -4,17 +4,42 @@ This is the modern replacement for the old TUI's ``App``: queue, job history
 and state live in a single object, and the HTTP API, CLI and MCP server are all
 thin clients of it.
 
-This step delivers the queue lifecycle: submit, cancel, list, get, save,
-delete, change and health, all persisted through :class:`~dream.storage.JobStore`.
-The background processing thread and the memory unload/restore orchestration
-arrive with the memory-handling step; until then jobs are enqueued but not yet
-run.
+This module delivers the queue lifecycle (submit, cancel, list, get, save,
+delete, change, health) plus the memory-handling orchestration that is the
+heart of the project (brief "Memory handling", steps 1-9, mapped in
+docs/PLAN.md §5):
+
+- One image at a time; everything else queues.
+- Before the first image of a run, record which models oMLX has loaded and
+  write that list to ``state.json`` *before* unloading, so a killed Dream
+  restores them at the next start.
+- Wait for a quiescence window (no active oMLX request for the grace period)
+  before unloading, so an in-flight chat reply is never cut off. Fail the job
+  after the maximum wait.
+- Unload the recorded models and confirm through the status endpoint that they
+  are gone before starting the image worker.
+- Run each image through a worker (its own process in production; the test fake
+  runs in-process). Confirm the worker is gone after completion, cancel, crash.
+- When the queue is empty, load again exactly the recorded models, and nothing
+  else. Between queued images, do not reload.
+- Restore after success, failure, cancel and timeout — exactly once per run.
+- If someone reloads the LLM during an image, let it; do not unload it a second
+  time, and do not load it twice at restore.
+- ``memory.enabled = false`` turns all of this off.
+
+The background processing thread is started with :meth:`DreamEngine.start` and
+stopped with :meth:`DreamEngine.stop`; the queue-lifecycle methods are safe to
+call from the API's event loop because they only enqueue, set a flag or read
+SQLite.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import random
 import shutil
+import signal
 import threading
 import time
 import uuid
@@ -22,13 +47,25 @@ from collections import deque
 from pathlib import Path
 
 from dream.models import Job, JobState
+from dream.omlx import OmlxError, OmlxUnsupported
 from dream.settings import Settings
 from dream.storage import JobStore
+from dream.worker import WorkerResult
 
 # Fallback image size when a job does not specify one. Made configurable later
 # if a use case demands it; the API/CLI always pass explicit sizes.
 DEFAULT_WIDTH = 1024
 DEFAULT_HEIGHT = 1024
+
+# How often the processing thread polls oMLX and the worker. Kept small so the
+# memory tests run fast; the real service could raise it via settings later.
+POLL_INTERVAL = 0.05
+
+# How long to wait for an unload to take effect before giving up.
+UNLOAD_CONFIRM_TIMEOUT = 30.0
+
+# How long to wait for a worker process to exit after cancel/crash.
+WORKER_GONE_TIMEOUT = 10.0
 
 
 class DreamError(Exception):
@@ -46,17 +83,64 @@ class JobSavedError(DreamError):
 class DreamEngine:
     """Owns the job queue, the SQLite history and the draft/output folders."""
 
-    def __init__(self, settings: Settings, store: JobStore | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        store: JobStore | None = None,
+        omlx=None,
+        worker=None,
+    ):
         self.settings = settings
         self.store = store or JobStore(settings.state_dir / "dream.db")
         self.drafts_dir = settings.state_dir / "drafts"
         self.drafts_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir = settings.output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.omlx = omlx
+        self.worker = worker
         self._queue: deque[str] = deque()
-        self._lock = threading.Lock()
+        # A Condition (not a plain Lock) so the processing thread can wait for
+        # queued work and be notified on submit. ``with self._lock`` still works.
+        self._lock = threading.Condition()
         # Job ids the processing loop should abort (set by cancel during a run).
         self._cancel_flags: set[str] = set()
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        # The job/worker currently being generated, so cancel can signal it.
+        self._current_job_id = ""
+        self._current_worker = None
+        self._state_file = settings.state_dir / "state.json"
+        # Timeouts as instance attributes so tests can shorten them.
+        self.unload_confirm_timeout = UNLOAD_CONFIRM_TIMEOUT
+        self.worker_gone_timeout = WORKER_GONE_TIMEOUT
+        # Crash recovery: if a previous Dream died mid-run, restore its models
+        # and kill any orphaned worker before anything else.
+        self._recover_from_crash()
+
+    # --- service lifecycle ---
+
+    def start(self) -> None:
+        """Start the background processing thread (idempotent)."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._process_loop, name="dream-engine", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self, timeout: float = 30.0) -> None:
+        """Stop the processing thread, signalling any running worker to cancel.
+
+        The thread finishes the current run (restoring models) before exiting.
+        """
+        self._stop_event.set()
+        with self._lock:
+            if self._current_worker is not None:
+                self._current_worker.request_cancel()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
 
     # --- queue lifecycle ---
 
@@ -111,8 +195,8 @@ class DreamEngine:
         """Cancel a job. Returns True if it was cancelled, False otherwise.
 
         A queued job is removed from the queue and marked cancelled. A job that
-        is already generating gets a cancel flag the processing loop checks; it
-        is still marked cancelled here. Terminal jobs are left untouched.
+        is already generating gets a cancel flag *and* its worker is signalled
+        to stop; it is still marked cancelled here. Terminal jobs are untouched.
         """
         job = self.store.get(job_id)
         if job is None or job.state.is_terminal:
@@ -121,6 +205,9 @@ class DreamEngine:
             if job_id in self._queue:
                 self._queue.remove(job_id)
             self._cancel_flags.add(job_id)
+            # If this job is generating right now, tell its worker to stop.
+            if job_id == self._current_job_id and self._current_worker is not None:
+                self._current_worker.request_cancel()
         job.state = JobState.CANCELLED
         job.updated_at = time.time()
         self.store.update(job)
@@ -175,6 +262,313 @@ class DreamEngine:
                 self._queue.remove(job_id)
             self._cancel_flags.discard(job_id)
         self.store.delete(job_id)
+
+    # --- processing thread ---
+
+    def _process_loop(self) -> None:
+        while not self._stop_event.is_set():
+            job_id = self._wait_for_job()
+            if job_id is None:
+                continue
+            self._run_once(job_id)
+
+    def _wait_for_job(self) -> str | None:
+        """Block until a non-cancelled job is queued or the engine stops."""
+        with self._lock:
+            while not self._queue and not self._stop_event.is_set():
+                self._lock.wait(timeout=0.2)
+            if self._stop_event.is_set():
+                return None
+            while self._queue:
+                jid = self._queue.popleft()
+                if jid in self._cancel_flags:
+                    self._cancel_flags.discard(jid)
+                    continue
+                return jid
+            return None
+
+    def _next_job(self) -> str | None:
+        """Pop the next non-cancelled job id, or None if the queue is empty."""
+        with self._lock:
+            while self._queue:
+                jid = self._queue.popleft()
+                if jid in self._cancel_flags:
+                    self._cancel_flags.discard(jid)
+                    continue
+                return jid
+            return None
+
+    def _run_once(self, first_job_id: str) -> None:
+        """Process one run: memory setup, all queued jobs, memory restore.
+
+        A run starts when the queue goes empty -> non-empty and ends when the
+        queue is empty again. Models are unloaded once at the start and restored
+        once at the end, no matter how many jobs the run processes or how each
+        one ends (success, failure, cancel, timeout).
+        """
+        recorded: list[str] = []
+        fail_reason = ""
+        memory_on = self.settings.memory.enabled and self.omlx is not None
+        if memory_on:
+            recorded, fail_reason = self._begin_run()
+        if fail_reason:
+            # Memory setup failed (quiescence timeout, or unload did not take).
+            # Fail the queued jobs; still run the restore so state is clean.
+            self._fail_job(first_job_id, fail_reason)
+            self._fail_queued(fail_reason)
+            if memory_on:
+                self._end_run(recorded)
+            return
+        current = first_job_id
+        while current is not None:
+            job = self.store.get(current)
+            if (
+                job is not None
+                and not job.state.is_terminal
+                and current not in self._cancel_flags
+            ):
+                self._process_job(job)
+            self._cancel_flags.discard(current)
+            current = self._next_job()
+        if memory_on:
+            self._end_run(recorded)
+
+    # --- memory orchestration ---
+
+    def _begin_run(self) -> tuple[list[str], str]:
+        """Record loaded models, write state, wait for quiescence, unload.
+
+        Returns ``(recorded_models, fail_reason)``. ``fail_reason`` is empty on
+        success. ``recorded_models`` is the list to restore at the end (possibly
+        empty if nothing was loaded, or if the run could not proceed).
+        """
+        try:
+            recorded = self.omlx.loaded_model_ids()
+        except OmlxError as exc:
+            return [], f"could not read loaded models: {exc}"
+        # Write the recorded list to disk BEFORE unloading, so a killed Dream
+        # restores them at the next start (brief step 7).
+        self._write_state(recorded, run_active=True)
+        if not self._wait_for_quiescence():
+            return recorded, "no idle window: oMLX never went quiet in time"
+        # Unload each recorded model. A server without unload endpoints degrades
+        # to a no-op (brief step 9).
+        for model_id in recorded:
+            try:
+                self.omlx.unload(model_id)
+            except OmlxUnsupported:
+                continue
+            except OmlxError as exc:
+                return recorded, f"unload failed for {model_id}: {exc}"
+        # Confirm they are gone before starting the image (brief step 4).
+        if not self._confirm_unloaded(recorded):
+            return recorded, "model did not unload"
+        return recorded, ""
+
+    def _end_run(self, recorded: list[str]) -> None:
+        """Restore exactly the recorded models (once) and clear state.json.
+
+        Skips any recorded model that is already loaded, so a model someone
+        reloaded during the image is never loaded twice (brief step 8).
+        """
+        for model_id in recorded:
+            try:
+                if not self.omlx.is_loaded(model_id):
+                    self.omlx.load(model_id)
+            except OmlxUnsupported:
+                continue
+            except OmlxError:
+                # Best effort: a failed restore is logged by the caller's job
+                # state, but we never leave state.json behind.
+                pass
+        self._clear_state()
+
+    def _wait_for_quiescence(self) -> bool:
+        """Wait until oMLX has had no active request for the grace period.
+
+        Returns True if a quiet window was found, False on timeout or stop.
+        Never returns while a request is active (oMLX would abort it).
+        """
+        deadline = time.time() + self.settings.memory.max_wait_seconds
+        grace = self.settings.memory.grace_period_seconds
+        quiet_since: float | None = None
+        while True:
+            if self._stop_event.is_set():
+                return False
+            if time.time() >= deadline:
+                return False
+            try:
+                active = self.omlx.active_requests()
+            except OmlxError:
+                active = 0  # cannot tell; assume quiet rather than block forever
+            now = time.time()
+            if active == 0:
+                if quiet_since is None:
+                    quiet_since = now
+                elif now - quiet_since >= grace:
+                    return True
+            else:
+                quiet_since = None  # a request became active; reset the timer
+            time.sleep(POLL_INTERVAL)
+
+    def _confirm_unloaded(self, model_ids: list[str]) -> bool:
+        """Poll the status endpoint until every recorded model is gone."""
+        if not model_ids:
+            return True
+        deadline = time.time() + self.unload_confirm_timeout
+        while time.time() < deadline:
+            try:
+                loaded = set(self.omlx.loaded_model_ids())
+            except OmlxError:
+                return False
+            if not any(m in loaded for m in model_ids):
+                return True
+            time.sleep(POLL_INTERVAL)
+        return False
+
+    def _write_state(self, recorded: list[str], run_active: bool) -> None:
+        worker_pid = 0
+        if self.worker is not None and self.worker.pid is not None:
+            worker_pid = self.worker.pid
+        state = {
+            "run_active": run_active,
+            "recorded_models": recorded,
+            "worker_pid": worker_pid,
+        }
+        try:
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            self._state_file.write_text(json.dumps(state))
+        except OSError:
+            pass  # never let state persistence crash the run
+
+    def _clear_state(self) -> None:
+        try:
+            if self._state_file.exists():
+                self._state_file.unlink()
+        except OSError:
+            pass
+
+    def _recover_from_crash(self) -> None:
+        """On startup, restore models and kill an orphaned worker from state.json.
+
+        If a previous Dream was killed mid-image, state.json holds the recorded
+        models and the worker's PID. Restore the models and make sure no worker
+        is left running (brief: "Dream is killed during an image and started
+        again: models are restored, and no worker is left running").
+        """
+        if not self._state_file.exists():
+            return
+        try:
+            state = json.loads(self._state_file.read_text())
+        except (json.JSONDecodeError, OSError):
+            self._clear_state()
+            return
+        if not isinstance(state, dict) or not state.get("run_active"):
+            self._clear_state()
+            return
+        recorded = state.get("recorded_models", []) or []
+        worker_pid = int(state.get("worker_pid", 0) or 0)
+        if worker_pid:
+            self._kill_worker(worker_pid)
+        if self.omlx is not None and recorded:
+            for model_id in recorded:
+                try:
+                    if not self.omlx.is_loaded(model_id):
+                        self.omlx.load(model_id)
+                except (OmlxError, OmlxUnsupported):
+                    pass
+        self._clear_state()
+
+    @staticmethod
+    def _kill_worker(pid: int) -> None:
+        """Terminate then kill an orphaned worker process; ignore if already gone."""
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return  # already dead
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)  # probe: alive?
+            except OSError:
+                return  # dead
+            time.sleep(0.05)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    # --- job processing ---
+
+    def _process_job(self, job: Job) -> None:
+        """Ensure the prompt, run the worker, and record the outcome."""
+        if not job.prompt:
+            # Prompt writing (description/change) arrives in a later step; until
+            # then a job must carry a finished prompt.
+            self._fail_job(job.id, "prompt writing is not available yet")
+            return
+        job.state = JobState.GENERATING
+        job.updated_at = time.time()
+        self.store.update(job)
+        spec = self._build_spec(job)
+        with self._lock:
+            self._current_job_id = job.id
+            self._current_worker = self.worker
+        if self.worker is None:
+            result = WorkerResult(error="no image worker configured")
+        else:
+            self.worker.reset_cancel()
+            result = self.worker.run(spec)
+        with self._lock:
+            self._current_job_id = ""
+            self._current_worker = None
+        # Re-read: cancel() may already have marked the job terminal.
+        current = self.store.get(job.id)
+        if current is None or current.state.is_terminal:
+            return
+        if result.cancelled:
+            current.state = JobState.CANCELLED
+        elif result.done:
+            current.state = JobState.DONE
+            current.path = result.path
+        else:
+            current.state = JobState.FAILED
+            current.error = result.error
+        current.updated_at = time.time()
+        self.store.update(current)
+
+    def _build_spec(self, job: Job) -> dict:
+        m = self.settings.mode(job.mode)
+        return {
+            "prompt": job.prompt,
+            "negative_prompt": job.negative_prompt,
+            "seed": job.seed,
+            "width": job.width,
+            "height": job.height,
+            "steps": m.steps,
+            "guidance": m.guidance,
+            "turbo_adapter": m.turbo_adapter,
+            "model_path": self.settings.model_path,
+            "adapter_path": self.settings.turbo_adapter or "",
+            "output_path": str(self.drafts_dir / f"{job.id}.png"),
+            "mode": job.mode,
+            "simulate": job.simulate,
+        }
+
+    def _fail_job(self, job_id: str, reason: str) -> None:
+        job = self.store.get(job_id)
+        if job is None or job.state.is_terminal:
+            return
+        job.state = JobState.FAILED
+        job.error = reason
+        job.updated_at = time.time()
+        self.store.update(job)
+
+    def _fail_queued(self, reason: str) -> None:
+        with self._lock:
+            ids = list(self._queue)
+            self._queue.clear()
+        for job_id in ids:
+            self._fail_job(job_id, reason)
 
     # --- internals ---
 
@@ -231,6 +625,7 @@ class DreamEngine:
         self.store.insert(job)
         with self._lock:
             self._queue.append(job.id)
+            self._lock.notify()  # wake the processing thread
         return job
 
 
