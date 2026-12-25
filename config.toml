@@ -1,0 +1,45 @@
+# Dream configuration — modes, prompt writer, memory handling, storage.
+# Safe to commit (no secrets, no machine-specific paths).
+# Secrets and per-machine paths live in `.env` (see `.env.example`).
+
+# Mode used when a job does not specify one.
+default_mode = "draft"
+
+# Unsaved drafts are deleted after this many days. 0 = never.
+# Saved images are never deleted by Dream.
+draft_retention_days = 7
+
+# --- Modes ---
+# Each mode defines the generation settings. Add new modes by copying a block.
+# `turbo_adapter = true` uses the turbo adapter from `.env` (DREAM_TURBO_ADAPTER).
+
+[modes.draft]
+steps = 8
+guidance = 1.0
+turbo_adapter = true
+negative_prompt = ""
+
+[modes.final]
+steps = 35
+guidance = 5.0
+turbo_adapter = false
+negative_prompt = " "
+
+# --- Memory handling ---
+# Set enabled = false to skip all unload/restore of oMLX models.
+[memory]
+enabled = true
+# Seconds of no active oMLX requests required before unloading (grace period).
+grace_period_seconds = 5
+# Give up and fail the job after this many seconds without an idle window.
+max_wait_seconds = 120
+
+# --- Prompt writer ---
+# The LLM turns a plain-language description into one flowing English prompt.
+[prompt_writer]
+temperature = 0.6
+max_words = 150
+timeout_seconds = 120
+# Optional overrides for the system prompts (code has good defaults).
+# write_system_prompt = "..."
+# edit_system_prompt = "..."

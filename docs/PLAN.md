@@ -294,6 +294,11 @@ description tells the calling model to end its turn and check later (its own
 model is about to be unloaded). A finished job returns the file path. Reads
 `DREAM_API_URL` + `DREAM_API_TOKEN` from the environment/.env.
 
+**mcp 2.x API note:** the installed `mcp` is 2.4.1, where `FastMCP` was renamed
+to `MCPServer` (`from mcp.server.mcpserver import MCPServer`). Use
+`@server.tool(name=..., description=...)` and `server.run(transport="stdio")`.
+(If pinning `mcp<2` instead, the v1 `FastMCP` API applies.)
+
 ### Hook
 
 `DREAM_HOOK` (from `.env`): a command run when a job ends, with
@@ -444,8 +449,8 @@ Required tests (from the brief):
 
 Each step tested and committed on `feat/dream`.
 
-1. [ ] Project skeleton: pyproject, .gitignore, .env.example, config.toml,
-       LICENSE, package stub.
+1. [x] Project skeleton: pyproject, .gitignore, .env.example, config.toml,
+       LICENSE, package stub. (uv env synced: mcp 2.4.1, httpx 0.29 for tests.)
 2. [ ] Settings (`.env` + `config.toml` loader) + tests.
 3. [ ] Storage (SQLite) + queue + tests.
 4. [ ] Memory handling (omlx client + engine orchestration) + fake oMLX + tests.

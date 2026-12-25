@@ -1,0 +1,27 @@
+# Secrets and machine-specific config — never commit.
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# uv
+uv.lock
+
+# Runtime state (database, recorded-models file, drafts)
+*.db
+*.db-journal
+state.json
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Test artifacts
+.pytest_cache/
+/tmp/
