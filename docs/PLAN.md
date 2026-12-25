@@ -455,7 +455,7 @@ Each step tested and committed on `feat/dream`.
 3. [x] Storage (SQLite) + queue + tests. (models.py, storage.py, engine.py queue lifecycle; 31 new tests, suite now 39 passing. Processing thread + memory orchestration land in step 4.)
 4. [x] Memory handling (omlx client + engine orchestration) + fake oMLX + tests. (omlx client + FakeOmlx in cc8e121; engine processing thread, run bookkeeping, quiescence wait, unload-confirm, crash recovery + 11 memory tests. Suite now 59 passing.)
 5. [x] Worker (launcher + mflux_worker + fake worker) + tests. (WorkerLauncher spawns the MFlux subprocess, reads JSON-line progress, confirms it is gone, exposes the PID; mflux_worker.py enforces MFlux>=0.25.0, full adapter-key coverage, turbo schedule, ssd_stream, no prompt metadata. 8 launcher tests; mflux_worker syntax-checked, real run pending. Suite 67.)
-6. [ ] Prompt writer + tests.
+6. [x] Prompt writer + tests. (PromptWriter.write/.edit via oMLX chat; flowing-description + lettering-in-quotes system prompts, overridable; engine writes prompts before unloading. Fixed the _wait_for_job pop bug. 11 tests. Suite 78.)
 7. [ ] HTTP API + auth + tests.
 8. [ ] CLI + tests.
 9. [ ] MCP server + tests.
