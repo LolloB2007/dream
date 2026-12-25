@@ -1,0 +1,144 @@
+"""Dream's HTTP API — bound to 127.0.0.1 only, bearer token on every endpoint.
+
+A thin layer over the engine: each endpoint validates the bearer token, calls
+one engine method and serialises the result. Submitting returns the job id at
+once (202); the image is made later by the engine's processing thread.
+
+The API token and the oMLX key never appear in logs, error messages or
+replies — only the job's own fields are serialised.
+"""
+
+from __future__ import annotations
+
+import hmac
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from pydantic import BaseModel
+
+from dream.engine import DreamEngine, DreamError, JobNotFound, JobSavedError
+from dream.models import Job
+
+
+class SubmitRequest(BaseModel):
+    description: str = ""
+    prompt: str = ""
+    mode: str | None = None
+    seed: int | None = None
+    width: int | None = None
+    height: int | None = None
+    negative_prompt: str | None = None
+
+
+class ChangeRequest(BaseModel):
+    instruction: str
+
+
+def _job_to_dict(job: Job) -> dict:
+    """Serialise a job. Never includes the API token or the oMLX key."""
+    return {
+        "id": job.id,
+        "state": job.state.value,
+        "prompt": job.prompt,
+        "description": job.description,
+        "mode": job.mode,
+        "seed": job.seed,
+        "width": job.width,
+        "height": job.height,
+        "saved": job.saved,
+        "path": job.path,
+        "error": job.error,
+        "step": job.step,
+        "total_steps": job.total_steps,
+        "eta_seconds": job.eta_seconds,
+        "source_job_id": job.source_job_id,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+    }
+
+
+def create_app(engine: DreamEngine, settings) -> FastAPI:
+    app = FastAPI(title="Dream", version="0.1.0")
+
+    async def require_auth(request: Request) -> None:
+        # Refuse everything when no credential is configured, rather than
+        # accepting an empty one.
+        if not settings.api_token:
+            raise HTTPException(status_code=401, detail="API token is not configured")
+        incoming = request.headers.get("Authorization", "")
+        if not incoming.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="missing bearer token")
+        presented = incoming[len("Bearer "):]
+        if not hmac.compare_digest(presented, settings.api_token):
+            raise HTTPException(status_code=401, detail="invalid token")
+
+    auth = [Depends(require_auth)]
+
+    @app.post("/jobs", status_code=202, dependencies=auth)
+    def submit(req: SubmitRequest) -> dict:
+        try:
+            job = engine.submit(
+                prompt=req.prompt,
+                description=req.description,
+                mode=req.mode,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+                negative_prompt=req.negative_prompt,
+            )
+        except DreamError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"job_id": job.id, "state": job.state.value}
+
+    @app.get("/jobs", dependencies=auth)
+    def list_jobs(limit: int = 100) -> dict:
+        return {"jobs": [_job_to_dict(j) for j in engine.list(limit=limit)]}
+
+    @app.get("/jobs/{job_id}", dependencies=auth)
+    def get_job(job_id: str) -> dict:
+        job = engine.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        return _job_to_dict(job)
+
+    @app.post("/jobs/{job_id}/cancel", dependencies=auth)
+    def cancel_job(job_id: str) -> dict:
+        cancelled = engine.cancel(job_id)
+        if not cancelled:
+            raise HTTPException(status_code=409, detail="job is not cancellable")
+        return {"job_id": job_id, "cancelled": True}
+
+    @app.post("/jobs/{job_id}/save", dependencies=auth)
+    def save_job(job_id: str) -> dict:
+        try:
+            job = engine.save(job_id)
+        except JobNotFound as exc:
+            raise HTTPException(status_code=404, detail="job not found") from exc
+        except DreamError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _job_to_dict(job)
+
+    @app.post("/jobs/{job_id}/change", status_code=202, dependencies=auth)
+    def change_job(job_id: str, req: ChangeRequest) -> dict:
+        try:
+            job = engine.change(job_id, req.instruction)
+        except JobNotFound as exc:
+            raise HTTPException(status_code=404, detail="job not found") from exc
+        except DreamError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"job_id": job.id, "state": job.state.value}
+
+    @app.delete("/jobs/{job_id}", dependencies=auth)
+    def delete_job(job_id: str) -> dict:
+        try:
+            engine.delete(job_id)
+        except JobNotFound as exc:
+            raise HTTPException(status_code=404, detail="job not found") from exc
+        except JobSavedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"job_id": job_id, "deleted": True}
+
+    @app.get("/health", dependencies=auth)
+    def health() -> dict:
+        return engine.health()
+
+    return app
