@@ -459,7 +459,7 @@ Each step tested and committed on `feat/dream`.
 7. [x] HTTP API + auth + tests. (create_app FastAPI, bearer token via hmac.compare_digest on every route, 401/404/409/400 mapping, job id at once on submit, token never in replies. 14 tests. Suite 92.)
 8. [x] CLI + tests. (dream console script: serve/start/stop + submit/watch/list/save/cancel as thin HTTP clients; __main__.py for 'python -m dream'. 12 tests against a real uvicorn server. Suite 104.)
 9. [x] MCP server + tests. (stdio MCPServer on mcp 2.4.1; six tools — generate_image/get_job/list_jobs/cancel_job/save_image/change_image — as thin ApiClient calls; generate_image returns the job id at once and its description tells the calling model to end its turn. 6 tests against a real uvicorn server, including the required "returns within a second while an image runs". Suite 110.)
-10. [ ] README + OMLX-NOTES + acceptance.sh.
+10. [x] README + OMLX-NOTES + acceptance.sh. (README rewritten as the full docs: architecture, install, CLI/API/MCP usage, jobs and files, config, hook, tests, known limits — change marked experimental as required. OMLX-NOTES.md was already complete. scripts/acceptance.sh: asks first, submits one real description job, verifies the image and the model restore, writes the git-ignored acceptance-report.md (home redacted), cancels on interrupt; credentials go to curl via stdin config so they never hit argv or logs. Exercised against fake API/oMLX servers: PASS, FAIL, abort and SIGINT paths. Suite 110.)
 11. [ ] Fresh-clone test in a temp dir; git-history secret/personal scan.
 
 ## 14. Known limits / decisions
