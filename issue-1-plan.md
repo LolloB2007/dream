@@ -22,7 +22,7 @@ issue's "All 115 existing tests pass"). Working tree clean on `main`.
 Tick an entry only after its commit lands **and** the full suite is green.
 
 - [x] Item 1: chat model never in memory during an image
-- [ ] Item 2: clean shutdown during an image
+- [x] Item 2: clean shutdown during an image
 - [ ] Item 3: queue survives a restart
 - [ ] Item 4: cancel always sticks
 - [ ] Item 5: refusals and empty replies fail the job

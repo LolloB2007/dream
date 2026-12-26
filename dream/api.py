@@ -11,6 +11,7 @@ replies — only the job's own fields are serialised.
 from __future__ import annotations
 
 import hmac
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel
@@ -57,7 +58,18 @@ def _job_to_dict(job: Job) -> dict:
 
 
 def create_app(engine: DreamEngine, settings) -> FastAPI:
-    app = FastAPI(title="Dream", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # Startup: the engine is started by cmd_serve; nothing to do here.
+        yield
+        # Shutdown: stop the engine (cancel/force-kill the worker, restore the
+        # recorded models) before the process exits. The ASGI lifespan runs on
+        # SIGTERM/Ctrl-C regardless of uvicorn re-raising the signal, and it
+        # completes before the process exits — code after uvicorn.run() may
+        # never run, so this is the safe place to shut the engine down.
+        engine.stop()
+
+    app = FastAPI(title="Dream", version="0.1.0", lifespan=lifespan)
 
     async def require_auth(request: Request) -> None:
         # Refuse everything when no credential is configured, rather than

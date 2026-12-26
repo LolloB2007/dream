@@ -45,6 +45,18 @@ sys.exit(0)
 """
 
 
+# A fake worker that traps SIGTERM and reports a cancel, mirroring the real
+# mflux_worker.py (an "error: cancelled" event, exit 130).
+CANCEL_SCRIPT = """
+import json, signal, sys, time
+def handle(signum, frame):
+    print(json.dumps({"type": "error", "message": "cancelled"}), flush=True)
+    sys.exit(130)
+signal.signal(signal.SIGTERM, handle)
+time.sleep(60)
+"""
+
+
 @pytest.fixture
 def spec(tmp_path: Path) -> dict:
     return {
@@ -156,3 +168,31 @@ def test_launcher_spec_file_is_written_and_cleaned(tmp_path, spec):
 def test_launcher_pid_is_none_before_run(tmp_path, spec):
     launcher = WorkerLauncher(sys.executable, _script(tmp_path, SUCCESS_SCRIPT))
     assert launcher.pid is None
+
+
+def test_launcher_cancel_reports_cancelled_not_error(tmp_path, spec):
+    # A worker Dream cancelled signals it with an "error: cancelled" event (the
+    # real mflux_worker.py does exactly this). The launcher must report it as
+    # cancelled, not failed: the cancel event is checked before the worker's
+    # error event, so a stopped job is never mislabelled as a failure.
+    launcher = WorkerLauncher(sys.executable, _script(tmp_path, CANCEL_SCRIPT))
+    box: dict = {}
+
+    def run() -> None:
+        box["result"] = launcher.run(spec)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    # Wait until the subprocess is up, then give its SIGTERM handler a moment
+    # to register before cancelling.
+    deadline = time.time() + 5
+    while time.time() < deadline and launcher.pid is None:
+        time.sleep(0.02)
+    assert launcher.pid is not None
+    time.sleep(0.3)
+    launcher.request_cancel()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    result = box["result"]
+    assert result.cancelled is True
+    assert result.error == ""

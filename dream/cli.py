@@ -127,7 +127,10 @@ def cmd_serve(args) -> int:
 
     settings = load_settings(args.env_file, args.config)
     omlx = OmlxClient(settings.omlx_url, settings.omlx_api_key)
-    worker = WorkerLauncher(settings.mflux_python)
+    # Test support: DREAM_WORKER_SCRIPT points the launcher at a fake worker
+    # script; the real default is dream/mflux_worker.py.
+    worker_script = os.environ.get("DREAM_WORKER_SCRIPT") or None
+    worker = WorkerLauncher(settings.mflux_python, worker_script=worker_script)
     prompt_writer = PromptWriter(omlx, settings)
     engine = DreamEngine(settings, omlx=omlx, worker=worker, prompt_writer=prompt_writer)
     # Prune unsaved drafts older than the retention window (0 = never).
@@ -187,6 +190,12 @@ def cmd_start(args) -> int:
     return 0
 
 
+# How long cmd_stop waits for the service process to exit after SIGTERM. Must
+# exceed the engine's stop() budget (worker force-stop + thread join) so a slow
+# but clean shutdown is not reported as a failure.
+STOP_WAIT_SECONDS = 120.0
+
+
 def cmd_stop(args) -> int:
     state = _state_dir(args.env_file)
     pid_file = state / "dream.pid"
@@ -199,10 +208,25 @@ def cmd_stop(args) -> int:
         pid = 0
     if pid and _process_alive(pid):
         os.kill(pid, signal.SIGTERM)
+        # Wait for the process to actually exit before reporting success and
+        # removing the pid file, so the service is never orphaned. This waits
+        # longer than the engine's stop() budget.
+        deadline = time.time() + STOP_WAIT_SECONDS
+        alive = True
+        while alive and time.time() < deadline:
+            time.sleep(0.1)
+            alive = _process_alive(pid)
+        if alive:
+            print(
+                f"dream (pid {pid}) did not stop in time; keeping the pid file",
+                file=sys.stderr,
+            )
+            return 1
         print(f"stopped dream (pid {pid})")
+        pid_file.unlink(missing_ok=True)
     else:
         print(f"process is not running")
-    pid_file.unlink(missing_ok=True)
+        pid_file.unlink(missing_ok=True)
     return 0
 
 

@@ -68,6 +68,11 @@ UNLOAD_CONFIRM_TIMEOUT = 30.0
 # How long to wait for a worker process to exit after cancel/crash.
 WORKER_GONE_TIMEOUT = 10.0
 
+# How long to wait for a cancelled worker to exit on shutdown before
+# force-killing it. A final-mode step runs ~20s on the target hardware and the
+# worker only notices a cancel between steps, so this must exceed one step.
+WORKER_STOP_TIMEOUT = 30.0
+
 
 class DreamError(Exception):
     """Base class for engine errors surfaced to the interfaces."""
@@ -119,6 +124,8 @@ class DreamEngine:
         # Timeouts as instance attributes so tests can shorten them.
         self.unload_confirm_timeout = UNLOAD_CONFIRM_TIMEOUT
         self.worker_gone_timeout = WORKER_GONE_TIMEOUT
+
+        self.worker_stop_timeout = WORKER_STOP_TIMEOUT
         # Crash recovery: if a previous Dream died mid-run, restore its models
         # and kill any orphaned worker before anything else.
         self._recover_from_crash()
@@ -135,18 +142,29 @@ class DreamEngine:
         )
         self._thread.start()
 
-    def stop(self, timeout: float = 30.0) -> None:
-        """Stop the processing thread, signalling any running worker to cancel.
+    def stop(self, timeout: float = 60.0) -> bool:
+        """Stop the processing thread; cancel and force-kill any worker.
 
-        The thread finishes the current run (restoring models) before exiting.
+        Signals the running worker to cancel, gives it a bounded time to stop
+        and then force-kills it (SIGKILL) if it is still running, so the engine
+        thread can finish the run and restore the recorded models before the
+        process exits. Returns True if the engine thread finished (models
+        restored), False if the wait ran out.
         """
         self._stop_event.set()
         with self._lock:
-            if self._current_worker is not None:
-                self._current_worker.request_cancel()
+            worker = self._current_worker
+        if worker is not None:
+            worker.request_cancel()
+            # Bounded wait, then force-kill so a worker that ignores the
+            # cancel signal cannot keep running after Dream exits.
+            worker.force_stop(timeout=self.worker_stop_timeout)
         if self._thread is not None:
             self._thread.join(timeout=timeout)
+            finished = not self._thread.is_alive()
             self._thread = None
+            return finished
+        return True
 
     # --- queue lifecycle ---
 
@@ -361,6 +379,11 @@ class DreamEngine:
             ):
                 self._process_job(job)
             self._cancel_flags.discard(current)
+            if self._stop_event.is_set():
+                # A stop was requested between jobs: leave the remaining jobs
+                # queued (do NOT fail them) so the next start re-queues them
+                # (item 3); just restore the recorded models below.
+                break
             current = self._next_job()
         if memory_on:
             self._end_run(recorded)

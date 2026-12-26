@@ -121,6 +121,15 @@ class ImageWorker:
         """Clear the cancel event before starting a new job."""
         self._cancel.clear()
 
+    def force_stop(self, timeout: float) -> None:
+        """Give a running worker a bounded time to stop, then force-kill it.
+
+        In-process workers (the test fake) stop via the cancel event; there is
+        no process to kill, so this is a no-op. The real launcher overrides it
+        to SIGKILL a subprocess that ignores the cancel signal.
+        """
+        return
+
     @property
     def pid(self) -> int | None:
         """PID of the running worker process, if any.
@@ -211,6 +220,26 @@ class WorkerLauncher(ImageWorker):
             except Exception:
                 pass
 
+    def force_stop(self, timeout: float) -> None:
+        """Wait for the worker subprocess to exit; SIGKILL it if it does not.
+
+        Called by the engine on shutdown so a worker that ignores the cancel
+        signal cannot keep running (and holding memory) after Dream exits.
+        """
+        proc = self._proc
+        if proc is None:
+            return
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                return
+            time.sleep(0.05)
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
     def run(self, spec: dict, on_start=None, on_progress=None) -> WorkerResult:
         fd, spec_path = tempfile.mkstemp(suffix=".json", prefix="dream-spec-")
         try:
@@ -248,12 +277,16 @@ class WorkerLauncher(ImageWorker):
             exit_code = self._proc.wait()
             # Confirm the process is gone before the engine starts the next one.
             self.confirm_gone(self._proc)
+            # A worker Dream cancelled signals it with an "error: cancelled"
+            # event, so the cancel event must be checked BEFORE the error
+            # event; otherwise a stopped job would be reported as failed.
             if result.done:
-                pass
-            elif result.error:
                 pass
             elif self._cancel.is_set():
                 result.cancelled = True
+                result.error = ""
+            elif result.error:
+                pass
             elif exit_code != 0:
                 result.error = f"worker exited with code {exit_code}"
             elif exit_code == 0:

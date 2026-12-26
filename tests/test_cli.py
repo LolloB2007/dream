@@ -183,3 +183,39 @@ def test_cli_cancel(api_server, monkeypatch, capsys):
     job_id = engine.list()[0].id
     assert main(["cancel", job_id]) == 0
     assert "cancelled" in capsys.readouterr().out
+
+
+# -- cmd_stop waits for the process ---------------------------------------
+
+
+def test_cmd_stop_waits_for_process_to_exit(tmp_path, monkeypatch, capsys):
+    # cmd_stop must not report success (or remove the pid file) until the
+    # process is actually gone. A controlled _process_alive that flips after a
+    # few polls proves it waits instead of returning right after SIGTERM. (The
+    # plan allows this variant over a fiddly delayed-exit subprocess.)
+    import dream.cli as cli
+
+    state = tmp_path / "state"
+    state.mkdir()
+    pid_file = state / "dream.pid"
+    pid_file.write_text("12345")
+    monkeypatch.setenv("DREAM_STATE_DIR", str(state))
+
+    polls = {"n": 0}
+
+    def fake_alive(pid):
+        polls["n"] += 1
+        return polls["n"] <= 3
+
+    monkeypatch.setattr(cli, "_process_alive", fake_alive)
+    # Do not actually signal the fake pid.
+    monkeypatch.setattr(cli.os, "kill", lambda pid, sig: None)
+
+    rc = cli.cmd_stop(cli.build_parser().parse_args(["stop"]))
+    assert rc == 0
+    # It polled more than once: it waited for the process instead of returning
+    # immediately after SIGTERM.
+    assert polls["n"] >= 2
+    # The pid file is removed only once the process is gone.
+    assert not pid_file.exists()
+    assert "stopped" in capsys.readouterr().out
