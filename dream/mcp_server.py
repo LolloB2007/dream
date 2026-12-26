@@ -1,0 +1,104 @@
+"""Dream's MCP server — a thin client of the HTTP API over stdio.
+
+The server exposes Dream to MCP-capable models. It has no logic of its own:
+every tool is a thin call to the Dream HTTP API. It reads the API URL and
+bearer credential from the environment or ``.env`` (``DREAM_API_URL`` /
+``DREAM_API_PORT`` and ``DREAM_API_TOKEN``); the credential is only sent as a
+Bearer header and never printed.
+
+``generate_image`` returns the job id straight away. Its description tells the
+calling model to end its turn and check later, because Dream is about to
+unload the model that serves it in order to free memory for the image.
+"""
+
+from __future__ import annotations
+
+from mcp.server.mcpserver import MCPServer
+
+from dream.cli import ApiClient, ApiError, _api_config
+
+
+GENERATE_DESCRIPTION = (
+    "Submit an image generation job to Dream. Returns a job id immediately; "
+    "the image is made in the background. IMPORTANT: end your turn right away "
+    "and check the job later with get_job — your own model is about to be "
+    "unloaded to free memory for the image. Provide either a finished prompt "
+    "(preferred) or a plain-language description."
+)
+
+
+def _call(fn, *args, **kwargs):
+    """Run a client call, turning an API error into a structured result."""
+    try:
+        return fn(*args, **kwargs)
+    except ApiError as exc:
+        return {"error": f"API error {exc.status}: {exc.body}"}
+
+
+def create_server(client: ApiClient) -> MCPServer:
+    server = MCPServer(
+        "dream",
+        instructions=(
+            "Dream generates images with MFlux on this Mac. Submit a job with "
+            "generate_image and check it later with get_job; never wait for the "
+            "image in the same turn."
+        ),
+    )
+
+    @server.tool(name="generate_image", description=GENERATE_DESCRIPTION)
+    def generate_image(prompt: str = "", description: str = "") -> dict:
+        if prompt:
+            return _call(client.submit, prompt=prompt)
+        if description:
+            return _call(client.submit, description=description)
+        return {"error": "provide either prompt or description"}
+
+    @server.tool(name="get_job", description="Get the status of a job. A finished job includes the file path.")
+    def get_job(job_id: str) -> dict:
+        return _call(client.get, job_id)
+
+    @server.tool(name="list_jobs", description="List recent Dream jobs.")
+    def list_jobs(limit: int = 50) -> dict:
+        return _call(client.list, limit=limit)
+
+    @server.tool(name="cancel_job", description="Cancel a queued or generating job.")
+    def cancel_job(job_id: str) -> dict:
+        return _call(client.cancel, job_id)
+
+    @server.tool(
+        name="save_image",
+        description="Save a finished draft to the output folder; returns the file path.",
+    )
+    def save_image(job_id: str) -> dict:
+        result = _call(client.save, job_id)
+        if "error" in result:
+            return result
+        return {
+            "job_id": job_id,
+            "path": result.get("path", ""),
+            "saved": result.get("saved", False),
+        }
+
+    @server.tool(
+        name="change_image",
+        description=(
+            "Edit an earlier image's prompt with an instruction; the new job "
+            "reuses its seed, size and mode. Experimental."
+        ),
+    )
+    def change_image(job_id: str, instruction: str) -> dict:
+        return _call(client.change, job_id, instruction)
+
+    return server
+
+
+def main() -> int:
+    url, bearer = _api_config(None)
+    client = ApiClient(url, bearer)
+    server = create_server(client)
+    server.run(transport="stdio")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
