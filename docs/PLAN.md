@@ -458,7 +458,7 @@ Each step tested and committed on `feat/dream`.
 6. [x] Prompt writer + tests. (PromptWriter.write/.edit via oMLX chat; flowing-description + lettering-in-quotes system prompts, overridable; engine writes prompts before unloading. Fixed the _wait_for_job pop bug. 11 tests. Suite 78.)
 7. [x] HTTP API + auth + tests. (create_app FastAPI, bearer token via hmac.compare_digest on every route, 401/404/409/400 mapping, job id at once on submit, token never in replies. 14 tests. Suite 92.)
 8. [x] CLI + tests. (dream console script: serve/start/stop + submit/watch/list/save/cancel as thin HTTP clients; __main__.py for 'python -m dream'. 12 tests against a real uvicorn server. Suite 104.)
-9. [ ] MCP server + tests.
+9. [x] MCP server + tests. (stdio MCPServer on mcp 2.4.1; six tools — generate_image/get_job/list_jobs/cancel_job/save_image/change_image — as thin ApiClient calls; generate_image returns the job id at once and its description tells the calling model to end its turn. 6 tests against a real uvicorn server, including the required "returns within a second while an image runs". Suite 110.)
 10. [ ] README + OMLX-NOTES + acceptance.sh.
 11. [ ] Fresh-clone test in a temp dir; git-history secret/personal scan.
 
