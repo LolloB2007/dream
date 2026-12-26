@@ -173,7 +173,10 @@ def test_cancel_while_waiting_restores_once(factory, fake, tmp_path):
     # oMLX is busy, so Dream waits for quiescence before unloading.
     fake.set_loaded(["qwen"])
     fake.active_requests = 1
-    engine = factory(tmp_path)
+    # Same headroom reasoning as test_chat_active_never_unloads_while_running:
+    # max_wait is the give-up deadline, and the default 0.5s is too tight for
+    # quiescence detection under load (this test flaked 1-in-30 runs otherwise).
+    engine = factory(tmp_path, grace=0.05, max_wait=2.0)
     job = engine.submit(prompt="a prompt cancelled while waiting")
     engine.start()
 
@@ -256,7 +259,12 @@ def test_three_queued_images_one_unload_one_restore(factory, fake, tmp_path):
 def test_chat_active_never_unloads_while_running(factory, fake, tmp_path):
     fake.set_loaded(["qwen"])
     fake.active_requests = 1
-    engine = factory(tmp_path)
+    # max_wait is the engine's give-up deadline, not a wait time: once the chat
+    # ends, quiescence is detected in ~0.1s regardless. The default 0.5s leaves
+    # no headroom for this test's own sleep + lock-contended assertions under
+    # load (the job would fail with "no idle window" — a test bug, not an
+    # engine one; the timeout path has its own test below).
+    engine = factory(tmp_path, grace=0.05, max_wait=2.0)
     job = engine.submit(prompt="a prompt behind an active chat")
     engine.start()
 
