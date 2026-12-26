@@ -129,6 +129,10 @@ class DreamEngine:
         # Crash recovery: if a previous Dream died mid-run, restore its models
         # and kill any orphaned worker before anything else.
         self._recover_from_crash()
+        # Re-queue jobs interrupted by a restart (issue #1 item 3). Runs
+        # regardless of memory.enabled (the queue is independent of memory
+        # handling) and before the processing thread starts.
+        self._recover_jobs()
 
     # --- service lifecycle ---
 
@@ -688,6 +692,26 @@ class DreamEngine:
                 except (OmlxError, OmlxUnsupported):
                     pass
         self._clear_state()
+
+    def _recover_jobs(self) -> None:
+        """Re-queue jobs interrupted by a restart (issue #1 item 3).
+
+        Queued jobs go back into the queue in their original order; jobs that
+        were in progress (writing_prompt / unloading / generating) are failed
+        with a clear "interrupted by restart" message. Uses update_if_active so
+        a terminal state is never clobbered.
+        """
+        for job in self.store.recoverable_jobs():
+            if job.state == JobState.QUEUED:
+                with self._lock:
+                    self._queue.append(job.id)
+            else:
+                # writing_prompt / unloading / generating: interrupted by the
+                # restart. Fail it so the row does not linger non-terminal.
+                job.state = JobState.FAILED
+                job.error = "interrupted by restart"
+                job.updated_at = time.time()
+                self.store.update_if_active(job)
 
     @staticmethod
     def _is_dream_worker(pid: int) -> bool:

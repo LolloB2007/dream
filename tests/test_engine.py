@@ -13,7 +13,7 @@ from dream.engine import (
     JobNotFound,
     JobSavedError,
 )
-from dream.models import JobState
+from dream.models import Job, JobState
 from dream.settings import Settings
 from dream.storage import JobStore
 from conftest import build_settings
@@ -207,3 +207,68 @@ def test_change_missing_job_raises(engine: DreamEngine) -> None:
     with pytest.raises(JobNotFound):
         engine.change("nope", "make it night")
     assert engine.get("nope") is None
+
+
+# -- issue #1 item 3: the queue survives a restart -------------------------
+
+
+def _make_job(job_id: str, created_at: float, state: JobState, prompt: str = "") -> Job:
+    return Job(
+        id=job_id,
+        created_at=created_at,
+        updated_at=created_at,
+        state=state,
+        mode="draft",
+        prompt=prompt,
+    )
+
+
+def test_restart_requeues_queued_and_fails_in_progress(tmp_path) -> None:
+    # The queue exists only in memory; on restart, queued jobs must go back in
+    # the queue in their original order and in-progress jobs must become failed
+    # with a clear message. Before the fix the new engine's queue was empty and
+    # the in-progress rows were left untouched.
+    settings = build_settings(tmp_path)
+    store = JobStore(settings.state_dir / "dream.db")
+    now = time.time()
+    jobs = [
+        _make_job("q1", now + 1, JobState.QUEUED, "first queued"),
+        _make_job("gen", now + 2, JobState.GENERATING, "in progress"),
+        _make_job("wp", now + 3, JobState.WRITING_PROMPT, "writing"),
+        _make_job("ul", now + 4, JobState.UNLOADING, "unloading"),
+        _make_job("q2", now + 5, JobState.QUEUED, "second queued"),
+    ]
+    for job in jobs:
+        store.insert(job)
+    store.close()
+
+    # A new engine over the same state_dir (same DB) recovers the queue.
+    engine = DreamEngine(settings)
+    try:
+        # The two queued jobs are back in the queue, in their original order.
+        assert list(engine._queue) == ["q1", "q2"]
+        # The in-progress jobs are failed with a clear message.
+        for jid in ("gen", "wp", "ul"):
+            got = engine.get(jid)
+            assert got is not None and got.state == JobState.FAILED
+            assert "interrupted by restart" in (got.error or "")
+    finally:
+        engine.store.close()
+
+
+def test_restart_does_not_clobber_terminal_jobs(tmp_path) -> None:
+    # A done/cancelled/failed job from before the restart is left untouched.
+    settings = build_settings(tmp_path)
+    store = JobStore(settings.state_dir / "dream.db")
+    now = time.time()
+    store.insert(_make_job("done", now + 1, JobState.DONE, "finished"))
+    store.insert(_make_job("cancel", now + 2, JobState.CANCELLED, "cancelled"))
+    store.close()
+
+    engine = DreamEngine(settings)
+    try:
+        assert list(engine._queue) == []
+        assert engine.get("done").state == JobState.DONE
+        assert engine.get("cancel").state == JobState.CANCELLED
+    finally:
+        engine.store.close()

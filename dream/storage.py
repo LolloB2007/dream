@@ -186,6 +186,22 @@ class JobStore:
             ).fetchall()
         return [_row_to_job(r) for r in rows]
 
+    def recoverable_jobs(self) -> list[Job]:
+        """Non-terminal jobs in creation order, for restart recovery.
+
+        Queued jobs are re-queued by the next engine in their original order;
+        jobs that were in progress (writing_prompt / unloading / generating)
+        are failed with a clear "interrupted by restart" message. Ordered by
+        created_at ASC so the queue order is preserved.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE state IN "
+                "('queued', 'writing_prompt', 'unloading', 'generating') "
+                "ORDER BY created_at ASC"
+            ).fetchall()
+        return [_row_to_job(r) for r in rows]
+
     def delete(self, job_id: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))

@@ -574,3 +574,32 @@ def test_midrun_quiescence_timeout_fails_job_and_queue_continues(fake, client, w
     finally:
         engine.stop()
         engine.store.close()
+
+
+# -- issue #1 item 3 (join with item 2): queue survives a stop + restart ---
+
+
+def test_stop_then_restart_runs_queued_jobs_in_order(factory, fake, worker, tmp_path):
+    # Stop the service with one job generating and two queued; a new engine on
+    # the same state folder re-queues the two queued jobs (item 3) and runs
+    # them in their original order. The two queued jobs stayed queued on stop
+    # because of item 2's "leave the queue intact on a stop".
+    fake.set_loaded(["qwen"])
+    engine1 = factory(tmp_path)
+    job_a = engine1.submit(prompt="a prompt that hangs", simulate="hang")
+    job_b = engine1.submit(prompt="the second queued prompt")
+    job_c = engine1.submit(prompt="the third queued prompt")
+    engine1.start()
+    assert wait_for_state(engine1, job_a.id, JobState.GENERATING) == JobState.GENERATING
+    # Stop the service: A is cancelled; B and C stay queued (item 2).
+    engine1.stop()
+    assert wait_for_state(engine1, job_a.id, JobState.CANCELLED) == JobState.CANCELLED
+
+    # A new engine on the same state folder recovers B and C (item 3).
+    engine2 = factory(tmp_path)
+    engine2.start()
+    assert wait_for_state(engine2, job_b.id, JobState.DONE) == JobState.DONE
+    assert wait_for_state(engine2, job_c.id, JobState.DONE) == JobState.DONE
+    # B ran before C: the original order is preserved.
+    prompts = [c["prompt"] for c in worker.calls]
+    assert prompts.index("the second queued prompt") < prompts.index("the third queued prompt")
