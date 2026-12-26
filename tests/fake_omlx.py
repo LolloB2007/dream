@@ -40,6 +40,9 @@ class FakeOmlx:
         self.auth_schemes: list[str] = []
         # Behaviour switches.
         self.chat_response = "a fake prompt written by the local model"
+        # The model the fake loads when a chat request names no model, mirroring
+        # the real oMLX loading its default model on the first chat request.
+        self.default_chat_model = "default-chat-model"
         # If True, unload returns 200 but the model stays loaded.
         self.stubborn_unload = False
         # If True, the load/unload endpoints answer 404 (server lacks them).
@@ -116,6 +119,13 @@ class FakeOmlx:
                         except json.JSONDecodeError:
                             req = {}
                         fake.chat_requests.append(req)
+                        # The real oMLX auto-loads a model on the first chat
+                        # request: the one named in the request, or its default
+                        # when no model is given (empty DREAM_OMLX_MODEL). The
+                        # fake mirrors that so the memory tests see the same
+                        # leak the real server causes.
+                        model = str(req.get("model", "") or "")
+                        fake.loaded.add(model or fake.default_chat_model)
                         self._send(200, {
                             "choices": [{"message": {"role": "assistant", "content": fake.chat_response}}]
                         })

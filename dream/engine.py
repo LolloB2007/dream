@@ -390,9 +390,18 @@ class DreamEngine:
         self._set_state_if_active(first_job_id, JobState.UNLOADING)
         if not self._wait_for_quiescence():
             return recorded, "no idle window: oMLX never went quiet in time"
-        # Unload each recorded model. A server without unload endpoints degrades
-        # to a no-op (brief step 9).
-        for model_id in recorded:
+        # Re-read the loaded set: the chat request in _write_prompts may have
+        # made oMLX auto-load a model that was not in `recorded` (the real
+        # server loads the chat model on the first request, and its default
+        # when no model is named). Unload every loaded model — not just the
+        # recorded ones — so no model Dream caused to load is in memory during
+        # the image. A server without unload endpoints degrades to a no-op.
+        try:
+            loaded_now = self.omlx.loaded_model_ids()
+        except OmlxError as exc:
+            # Unknown is not the same as unloaded: fail the run.
+            return recorded, f"could not read loaded models: {exc}"
+        for model_id in loaded_now:
             try:
                 self.omlx.unload(model_id)
             except OmlxUnsupported:
@@ -400,7 +409,7 @@ class DreamEngine:
             except OmlxError as exc:
                 return recorded, f"unload failed for {model_id}: {exc}"
         # Confirm they are gone before starting the image (brief step 4).
-        if not self._confirm_unloaded(recorded):
+        if not self._confirm_unloaded(loaded_now):
             return recorded, "model did not unload"
         return recorded, ""
 
@@ -457,6 +466,8 @@ class DreamEngine:
         if not self.store.update_if_active(job):
             return False  # already terminal
         reloaded = False
+        write_error = ""
+        became_terminal = False
         try:
             if model_id and not self.omlx.is_loaded(model_id):
                 self.omlx.load(model_id)
@@ -468,29 +479,43 @@ class DreamEngine:
             else:
                 job.prompt = self.prompt_writer.write(job.description)
             job.updated_at = time.time()
-            if not self.store.update_if_active(job):
-                return False  # became terminal during the write
+            became_terminal = not self.store.update_if_active(job)
         except Exception as exc:  # noqa: BLE001 - fail the job, keep the run
-            self._fail_job(job.id, f"prompt writing failed: {exc}")
+            write_error = f"prompt writing failed: {exc}"
+
+        if not reloaded:
+            # No model was reloaded, so there is nothing to clean up; report
+            # the write outcome directly.
+            if write_error:
+                self._fail_job(job.id, write_error)
+                return False
+            return not became_terminal
+
+        # A model was reloaded: it must be cleaned up (wait for a quiet window,
+        # unload, confirm) before any image, on EVERY path once reloaded is
+        # True. On a quiescence timeout, fail the job rather than unload — a
+        # request may still be active and would be cut off.
+        self._set_state_if_active(job.id, JobState.UNLOADING)
+        if not self._wait_for_quiescence():
+            self._fail_job(
+                job.id, write_error or "no idle window: oMLX never went quiet in time"
+            )
             return False
-        # If we had to reload the LLM, unload it again before generating so
-        # memory is still freed for the image.
-        if reloaded:
-            self._set_state_if_active(job.id, JobState.UNLOADING)
-            if not self._wait_for_quiescence():
-                self._fail_job(job.id, "no idle window: oMLX never went quiet in time")
-                return False
-            try:
-                self.omlx.unload(model_id)
-            except OmlxUnsupported:
-                pass
-            except OmlxError as exc:
-                self._fail_job(job.id, f"unload failed for {model_id}: {exc}")
-                return False
-            if not self._confirm_unloaded([model_id]):
-                self._fail_job(job.id, "model did not unload")
-                return False
-        return True
+        try:
+            self.omlx.unload(model_id)
+        except OmlxUnsupported:
+            pass
+        except OmlxError as exc:
+            self._fail_job(job.id, write_error or f"unload failed for {model_id}: {exc}")
+            return False
+        if not self._confirm_unloaded([model_id]):
+            self._fail_job(job.id, write_error or "model did not unload")
+            return False
+        # The reloaded model is gone; now report the write outcome.
+        if write_error:
+            self._fail_job(job.id, write_error)
+            return False
+        return not became_terminal
 
     def _end_run(self, recorded: list[str]) -> None:
         """Restore exactly the recorded models (once) and clear state.json.

@@ -32,7 +32,7 @@ import pytest
 
 from dream.engine import DreamEngine
 from dream.models import JobState
-from dream.omlx import OmlxClient
+from dream.omlx import OmlxClient, OmlxError
 from dream.prompt_writer import PromptWriter
 from dream.settings import Settings
 from conftest import build_settings
@@ -443,3 +443,134 @@ def test_first_job_is_unloading_while_waiting(factory, fake, tmp_path):
     # Let the chat finish; Dream may now proceed.
     fake.active_requests = 0
     assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+
+
+# -- issue #1 item 1: the chat model must never be in memory during an image --
+
+
+def _make_engine_with_writer(tmp_path, client, worker, omlx_model="", grace=0.05, max_wait=0.5):
+    """An engine wired to a real prompt writer (so description jobs chat)."""
+    settings = make_mem_settings(tmp_path, grace=grace, max_wait=max_wait)
+    settings.omlx_model = omlx_model
+    pw = PromptWriter(client, settings)
+    return DreamEngine(settings, omlx=client, worker=worker, prompt_writer=pw)
+
+
+def test_chat_model_loaded_on_chat_stays_out_of_image_named(fake, client, worker, tmp_path):
+    # The real oMLX auto-loads the named chat model on the first chat request.
+    # That model must not be in memory while an image is made, and must not be
+    # restored at the end (it was not loaded before the run).
+    fake.set_loaded([])
+    engine = _make_engine_with_writer(tmp_path, client, worker, omlx_model="chat-model")
+    try:
+        job_a = engine.submit(description="a fox in the snow")  # prompt via chat
+        job_b = engine.submit(prompt="a hanging test prompt", simulate="hang")
+        engine.start()
+        # Job B holds the run open; while it generates, the chat model is out.
+        assert wait_for_state(engine, job_b.id, JobState.GENERATING) == JobState.GENERATING
+        assert "chat-model" not in fake.loaded_snapshot()
+        assert engine.cancel(job_b.id) is True
+        assert wait_for_state(engine, job_b.id, JobState.CANCELLED) == JobState.CANCELLED
+        assert wait_for_run_done(engine)
+        # Nothing was loaded before the run, so nothing is restored.
+        assert fake.loaded_snapshot() == []
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_chat_default_model_loaded_on_chat_stays_out_of_image(fake, client, worker, tmp_path):
+    # With an empty DREAM_OMLX_MODEL, oMLX loads its DEFAULT model on chat.
+    # That default must also stay out of the image and not be restored.
+    fake.set_loaded([])
+    fake.default_chat_model = "default-model"
+    engine = _make_engine_with_writer(tmp_path, client, worker, omlx_model="")
+    try:
+        job_a = engine.submit(description="a fox in the snow")
+        job_b = engine.submit(prompt="a hanging test prompt", simulate="hang")
+        engine.start()
+        assert wait_for_state(engine, job_b.id, JobState.GENERATING) == JobState.GENERATING
+        assert "default-model" not in fake.loaded_snapshot()
+        assert engine.cancel(job_b.id) is True
+        assert wait_for_state(engine, job_b.id, JobState.CANCELLED) == JobState.CANCELLED
+        assert wait_for_run_done(engine)
+        assert fake.loaded_snapshot() == []
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+class _ReReadFailsOmlx:
+    """Wraps a real oMLX client; the second loaded_model_ids() read fails.
+
+    The first read (before the prompt write) succeeds; the post-prompt re-read
+    raises, so the run must fail instead of proceeding with an unknown state.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._reads = 0
+
+    def loaded_model_ids(self):
+        self._reads += 1
+        if self._reads >= 2:
+            raise OmlxError("status endpoint is down")
+        return self._inner.loaded_model_ids()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_status_error_after_prompt_write_fails_the_run(fake, client, worker, tmp_path):
+    # If the post-prompt re-read of loaded models raises, the run must fail the
+    # job and never reach the image: unknown is not the same as unloaded.
+    fake.set_loaded([])
+    stub = _ReReadFailsOmlx(client)
+    settings = make_mem_settings(tmp_path)
+    settings.omlx_model = "chat-model"
+    pw = PromptWriter(client, settings)  # chat still works; only the re-read fails
+    engine = DreamEngine(settings, omlx=stub, worker=worker, prompt_writer=pw)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.FAILED) == JobState.FAILED
+        got = engine.get(job.id)
+        assert got is not None and "could not read loaded models" in (got.error or "")
+        # The image was never started.
+        assert worker.calls == []
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_midrun_quiescence_timeout_fails_job_and_queue_continues(fake, client, worker, tmp_path):
+    # A mid-run job whose quiet window never arrives must fail WITHOUT an unload
+    # and WITHOUT an image, and the next queued job must still run.
+    fake.set_loaded(["qwen"])
+    engine = _make_engine_with_writer(
+        tmp_path, client, worker, omlx_model="qwen", grace=0.05, max_wait=0.3
+    )
+    try:
+        job_a = engine.submit(prompt="a prompt that holds the run open", simulate="hang")
+        engine.start()
+        assert wait_for_state(engine, job_a.id, JobState.GENERATING) == JobState.GENERATING
+        # B arrives mid-run (description -> mid-run prompt write); C behind it.
+        job_b = engine.submit(description="a fox crossing a snowy forest")
+        job_c = engine.submit(prompt="a prompt that runs after the timeout")
+        # oMLX never goes quiet, so B's mid-run unload can never proceed.
+        fake.active_requests = 1
+        # Finish A so B is processed.
+        assert engine.cancel(job_a.id) is True
+        # B fails on the quiescence timeout.
+        assert wait_for_state(engine, job_b.id, JobState.FAILED) == JobState.FAILED
+        got_b = engine.get(job_b.id)
+        assert got_b is not None and "idle window" in (got_b.error or "")
+        # B never reached the worker (no image for it).
+        assert all(f"{job_b.id}.png" not in c["output_path"] for c in worker.calls)
+        # The next queued job still runs.
+        assert wait_for_state(engine, job_c.id, JobState.DONE) == JobState.DONE
+        # B's reloaded model was never unloaded: only the run-start unload ran.
+        assert fake.unload_count("qwen") == 1
+    finally:
+        engine.stop()
+        engine.store.close()
