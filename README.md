@@ -1,11 +1,182 @@
 # Dream
 
-Local image generation with MFlux on macOS. (Full documentation is written in
-the final step; this placeholder exists so the package builds.)
+Local image generation with MFlux (Qwen-Image-2.1 / "Omni") on macOS.
 
-Dream makes images one at a time, freeing the memory of the chat LLM (served by
-oMLX) before each image and restoring exactly the models that were loaded
-before. It exposes an HTTP API, a command line and an MCP server.
+Dream makes images one at a time, freeing the memory of the chat LLM (served
+by oMLX) before each image and
+restoring exactly the models that were loaded before. On a Mac the chat LLM
+and the image model compete for the same unified memory; Dream unloads the
+LLM, generates one image in its own process, then puts the LLM back.
 
-See `docs/PLAN.md` for the build plan and `docs/OMLX-NOTES.md` for oMLX
-findings.
+It exposes an HTTP API, a command line and an MCP server.
+
+## How it works
+
+One long-running **service** process hosts the queue engine and the HTTP API.
+The CLI and the MCP server are thin HTTP clients of the API — no logic of
+their own.
+
+For every run (a consecutive batch of queued jobs):
+
+1. Record which models oMLX currently has loaded.
+2. Wait for quiescence — no active oMLX requests for a grace period — so a
+   chat request is never aborted.
+3. Unload the recorded models and confirm through the status endpoint that
+   they are really gone. If a model stays loaded, the image does not start.
+4. Run one image in its own worker subprocess (MFlux), one job at a time.
+5. When the queue is empty, load again exactly the recorded models, and
+   nothing else.
+
+The recorded list is written to disk *before* unloading, so a Dream that is
+killed mid-image restores the models on its next start and kills the
+orphaned worker.
+
+## Requirements
+
+- macOS, Python 3.11+, [uv](https://docs.astral.sh/uv/).
+- An oMLX server running locally (for prompt writing and memory management).
+- The MFlux image engine as a uv tool, **version 0.25.0 or newer** (0.24.0
+  silently applies only part of the turbo adapter).
+- Model weights: the Omni / Qwen-Image model directory and the turbo adapter
+  safetensors. Dream does not include or download weights.
+
+## Install
+
+```sh
+uv sync
+cp .env.example .env   # then fill in real values; .env is git-ignored
+```
+
+Secrets and machine-specific paths live in `.env` (see `.env.example` — every
+key is explained there). Modes, memory handling and prompt-writer settings
+live in `config.toml`, which is safe to commit.
+
+## Run the service
+
+```sh
+uv run dream start          # start in the background
+uv run dream stop           # stop it
+uv run dream serve          # or run in the foreground
+```
+
+The API binds to `127.0.0.1` only and requires a bearer token
+(`DREAM_API_TOKEN`) on every endpoint.
+
+## Command line
+
+```sh
+uv run dream submit --description "a red fox crossing a snowy forest at dawn"
+uv run dream submit --prompt "a finished prompt, skips the LLM" --mode final --seed 42
+uv run dream watch <job_id>        # poll until the job finishes
+uv run dream list                  # recent jobs
+uv run dream save <job_id>         # move a finished draft to the output folder
+uv run dream cancel <job_id>
+```
+
+A `--description` is turned into a prompt by the chat LLM (oMLX); a
+`--prompt` is used as-is.
+
+## HTTP API
+
+All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
+
+| endpoint | method | purpose |
+| --- | --- | --- |
+| `/jobs` | POST | submit (`description` or `prompt`, optional `mode`, `seed`, `width`, `height`); returns the job id at once (202) |
+| `/jobs` | GET | list jobs (`?limit=`) |
+| `/jobs/{id}` | GET | status/details |
+| `/jobs/{id}/cancel` | POST | cancel a queued or generating job |
+| `/jobs/{id}/save` | POST | move a finished draft to the output folder |
+| `/jobs/{id}/change` | POST | edit an earlier job's prompt with an instruction; the new job reuses its seed, size and mode (**experimental**, see below) |
+| `/jobs/{id}` | DELETE | delete the record and the draft file (refuses to delete saved images) |
+| `/health` | GET | liveness |
+
+## MCP server
+
+```sh
+uv run python -m dream.mcp_server
+```
+
+A stdio MCP server exposing six tools: `generate_image`, `get_job`,
+`list_jobs`, `cancel_job`, `save_image`, `change_image`. It reads
+`DREAM_API_URL` (or `DREAM_API_PORT`) and `DREAM_API_TOKEN` from the
+environment or `.env`.
+
+`generate_image` returns the job id straight away — its description tells the
+calling model to end its turn and check later, because Dream is about to
+unload the model that serves it in order to free memory for the image. A
+finished job returns the file path.
+
+## Jobs and files
+
+States: `queued` → (`writing_prompt`) → `unloading` → `generating` →
+`done` | `failed` | `cancelled`. `saved` (0/1) is orthogonal to the state.
+
+Images are named `YYYYMMDD-HHMMSS-<seed>.png` — never the prompt. Unsaved
+drafts live in the state directory (`DREAM_STATE_DIR`, default `~/.dream`)
+and are deleted after `draft_retention_days` (default 7, `0` = never). On
+save the file moves to `DREAM_OUTPUT_DIR`. Saved images are never deleted by
+Dream. The prompt is never embedded in the image (metadata embedding is off).
+
+## Configuration
+
+`config.toml` (safe to commit):
+
+- `default_mode`, `draft_retention_days`
+- `[modes.draft]` / `[modes.final]` — steps, guidance, turbo adapter,
+  negative prompt. Add new modes by copying a block.
+- `[memory]` — `enabled` (false disables all unload/restore),
+  `grace_period_seconds`, `max_wait_seconds`
+- `[prompt_writer]` — temperature, max words, timeout; system prompts have
+  code defaults and can be overridden
+
+`.env` (secrets / machine-specific): `DREAM_OMLX_URL`, `DREAM_OMLX_API_KEY`,
+`DREAM_OMLX_MODEL`, `DREAM_API_TOKEN`, `DREAM_API_PORT`, `DREAM_MFLUX_PYTHON`,
+`DREAM_MODEL_PATH`, `DREAM_TURBO_ADAPTER`, `DREAM_OUTPUT_DIR`,
+`DREAM_STATE_DIR`, `DREAM_HOOK`.
+
+### Hook
+
+`DREAM_HOOK` is an optional command run when a job ends, with
+`DREAM_JOB_ID`, `DREAM_JOB_STATUS`, `DREAM_JOB_PATH` (and `DREAM_JOB_ERROR`)
+in its environment.
+
+## Tests
+
+```sh
+uv run pytest
+```
+
+The suite (110 tests) never touches a real oMLX server or starts a real image
+generation: it runs against a fake oMLX HTTP server and a fake image worker.
+
+## Acceptance run
+
+The real end-to-end run on real hardware is `scripts/acceptance.sh` — it asks
+before touching anything, submits one real image job, verifies the image and
+the model restore, writes `acceptance-report.md` (git-ignored), and cancels
+the job on interrupt so the models are restored.
+
+## Known limits
+
+- **Change (edit) is experimental**: nobody has verified that the same seed
+  keeps the picture similar with this model.
+- A description/change job submitted mid-run (after the LLM was already
+  unloaded) requires Dream to reload the LLM to write the prompt, then unload
+  it again before generating — an edge case, not covered by the required
+  tests.
+- oMLX exposes one server-wide `active_requests` aggregate, so Dream waits
+  conservatively even if the active request belongs to a model it is not
+  unloading.
+- ETA is estimated from recent step durations; steps slow down as the fanless
+  Mac heats up.
+
+## Documentation
+
+- `docs/PLAN.md` — the build plan and its status.
+- `docs/OMLX-NOTES.md` — oMLX findings (active requests, unload semantics)
+  with source locations.
+
+## License
+
+MIT — see `LICENSE`.

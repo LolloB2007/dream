@@ -17,6 +17,9 @@ uv.lock
 *.db-journal
 state.json
 
+# Acceptance-run report (contains local paths; redacted but still machine-specific)
+acceptance-report.md
+
 # Editor / OS
 .DS_Store
 .idea/
