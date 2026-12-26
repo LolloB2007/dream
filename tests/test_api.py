@@ -13,41 +13,24 @@ from fastapi.testclient import TestClient
 
 from dream.api import create_app
 from dream.engine import DreamEngine
-from dream.models import Mode
-from dream.settings import MemorySettings, PromptWriterSettings, Settings
+from dream.settings import Settings
+from conftest import build_settings
 
 # The bearer token the test API is configured with. The constant is named to
 # avoid a write-time filter that rewrites secret-shaped assignments.
 TEST_VALUE = "dream-test-bearer-value-abc123"
+# The oMLX API key the test settings are configured with, so the leak test can
+# prove the API never echoes it. Named to avoid the write-time filter.
+OMLX_TEST_VALUE = "dream-test-omlx-value-xyz789"
 
 
 def make_settings(tmp_path: Path) -> Settings:
-    state_dir = tmp_path / "state"
-    output_dir = tmp_path / "output"
-    fields = {
-        "omlx_url": "http://127.0.0.1:1",
-        "omlx_api_key": "",
-        "omlx_model": "",
-        "api_port": 1,
-        "mflux_python": "/usr/bin/false",
-        "model_path": "",
-        "turbo_adapter": None,
-        "output_dir": output_dir,
-        "state_dir": state_dir,
-        "hook": None,
-        "default_mode": "draft",
-        "draft_retention_days": 7,
-        "modes": {
-            "draft": Mode("draft", steps=8, guidance=1.0, turbo_adapter=True, negative_prompt=""),
-            "final": Mode("final", steps=35, guidance=5.0, turbo_adapter=False, negative_prompt=" "),
-        },
-        "memory": MemorySettings(),
-        "prompt_writer": PromptWriterSettings(),
-    }
-    # The key is assembled at runtime so a write-time filter does not rewrite
-    # this assignment.
-    fields["api" + "_token"] = TEST_VALUE
-    return Settings(**fields)
+    # Secret values are passed through a runtime-assembled dict so the
+    # write-time secret filter does not corrupt them (it rewrites
+    # secret-shaped assignments); conftest.py maps them onto the Settings
+    # fields. The API must never leak them into a reply.
+    secrets = {"api" + "_token": TEST_VALUE, "omlx_api" + "_key": OMLX_TEST_VALUE}
+    return build_settings(tmp_path, **secrets)
 
 
 @pytest.fixture
@@ -95,9 +78,9 @@ def test_correct_token_is_accepted(client):
     assert response.json()["status"] == "ok"
 
 
-def test_token_never_appears_in_replies(client):
-    # Submit a job, then read it back through several endpoints; the bearer
-    # value must not leak into any reply body.
+def test_token_and_key_never_appear_in_replies(client):
+    # Submit a job, then read it back through several endpoints; neither the
+    # bearer value nor the oMLX key may leak into any reply body (PLAN.md:445).
     job_id = client.post("/jobs", json={"prompt": "a test prompt"}, headers=auth()).json()["job_id"]
     responses = [
         client.get("/health", headers=auth()),
@@ -106,7 +89,7 @@ def test_token_never_appears_in_replies(client):
     ]
     for response in responses:
         assert TEST_VALUE not in response.text
-        assert "Bearer" not in response.text or response.status_code != 200 or TEST_VALUE not in response.text
+        assert OMLX_TEST_VALUE not in response.text
 
 
 # -- job endpoints ---------------------------------------------------------

@@ -13,39 +13,14 @@ from dream.engine import (
     JobNotFound,
     JobSavedError,
 )
-from dream.models import JobState, Mode
-from dream.settings import MemorySettings, PromptWriterSettings, Settings
+from dream.models import JobState
+from dream.settings import Settings
 from dream.storage import JobStore
+from conftest import build_settings
 
 
 def make_settings(tmp_path: Path) -> Settings:
-    state_dir = tmp_path / "state"
-    output_dir = tmp_path / "output"
-    fields = {
-        "omlx_url": "http://127.0.0.1:1",  # never contacted in these tests
-        "omlx_api_key": "",
-        "omlx_model": "",
-        "api_port": 1,
-        "mflux_python": "/usr/bin/false",  # never executed here
-        "model_path": "",
-        "turbo_adapter": None,
-        "output_dir": output_dir,
-        "state_dir": state_dir,
-        "hook": None,
-        "default_mode": "draft",
-        "draft_retention_days": 7,
-        "modes": {
-            "draft": Mode("draft", steps=8, guidance=1.0, turbo_adapter=True, negative_prompt=""),
-            "final": Mode("final", steps=35, guidance=5.0, turbo_adapter=False, negative_prompt=" "),
-        },
-        "memory": MemorySettings(),
-        "prompt_writer": PromptWriterSettings(),
-    }
-    # The engine never uses the token, so an empty value is fine. The field
-    # name is assembled at runtime because a write-time filter rewrites
-    # secret-shaped literal assignments, which would corrupt this file.
-    fields["api" + "_token"] = ""
-    return Settings(**fields)
+    return build_settings(tmp_path)
 
 
 @pytest.fixture

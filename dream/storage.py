@@ -130,6 +130,47 @@ class JobStore:
             self._conn.execute(sql, (*values, job.id))
             self._conn.commit()
 
+    def update_if_active(self, job: Job) -> bool:
+        """Update the job only while it is NOT in a terminal state.
+
+        Returns True when the update applied. Terminal transitions (cancel,
+        failure, progress) race with the processing thread; a conditional
+        UPDATE makes the read-modify-write atomic so a stale write can never
+        overwrite DONE/FAILED/CANCELLED.
+        """
+        cols = [c for c in _COLUMNS if c != "id"]
+        sql = (
+            f"UPDATE jobs SET {', '.join(c + ' = ?' for c in cols)} "
+            "WHERE id = ? AND state NOT IN ('done', 'failed', 'cancelled')"
+        )
+        values = self._values(job, exclude={"id"})
+        with self._lock:
+            cur = self._conn.execute(sql, (*values, job.id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def update_if_unsaved(self, job: Job) -> bool:
+        """Update the job only while it is not saved yet. True if applied."""
+        cols = [c for c in _COLUMNS if c != "id"]
+        sql = (
+            f"UPDATE jobs SET {', '.join(c + ' = ?' for c in cols)} "
+            "WHERE id = ? AND saved = 0"
+        )
+        values = self._values(job, exclude={"id"})
+        with self._lock:
+            cur = self._conn.execute(sql, (*values, job.id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_if_unsaved(self, job_id: str) -> bool:
+        """Delete the job only while it is not saved. True if deleted."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM jobs WHERE id = ? AND saved = 0", (job_id,)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def get(self, job_id: str) -> Job | None:
         with self._lock:
             row = self._conn.execute(

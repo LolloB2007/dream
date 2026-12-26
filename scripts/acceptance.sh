@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Dream acceptance run — the real end-to-end run, by Lorenzo.
+# Dream acceptance run — the real end-to-end run, by the operator.
 #
 # Asks before touching anything real, submits one real image job through the
 # Dream API, watches it to completion, verifies the image exists and that the

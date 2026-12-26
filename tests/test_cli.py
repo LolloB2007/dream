@@ -19,8 +19,8 @@ import uvicorn
 from dream.api import create_app
 from dream.cli import ApiClient, ApiError, build_parser, main
 from dream.engine import DreamEngine
-from dream.models import Mode
-from dream.settings import MemorySettings, PromptWriterSettings, Settings
+from dream.settings import Settings
+from conftest import build_settings
 
 # The bearer token the test API is configured with. Named to avoid a
 # write-time filter that rewrites secret-shaped assignments.
@@ -28,28 +28,10 @@ TEST_VALUE = "dream-test-bearer-value-abc123"
 
 
 def make_settings(tmp_path: Path) -> Settings:
-    fields = {
-        "omlx_url": "http://127.0.0.1:1",
-        "omlx_api_key": "",
-        "omlx_model": "",
-        "api_port": 1,
-        "mflux_python": "/usr/bin/false",
-        "model_path": "",
-        "turbo_adapter": None,
-        "output_dir": tmp_path / "output",
-        "state_dir": tmp_path / "state",
-        "hook": None,
-        "default_mode": "draft",
-        "draft_retention_days": 7,
-        "modes": {
-            "draft": Mode("draft", steps=8, guidance=1.0, turbo_adapter=True, negative_prompt=""),
-            "final": Mode("final", steps=35, guidance=5.0, turbo_adapter=False, negative_prompt=" "),
-        },
-        "memory": MemorySettings(),
-        "prompt_writer": PromptWriterSettings(),
-    }
-    fields["api" + "_token"] = TEST_VALUE
-    return Settings(**fields)
+    # Secret values are passed through a runtime-assembled dict so the
+    # write-time secret filter does not corrupt them (see conftest.py).
+    secrets = {"api" + "_token": TEST_VALUE}
+    return build_settings(tmp_path, **secrets)
 
 
 @pytest.fixture

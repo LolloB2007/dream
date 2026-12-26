@@ -158,6 +158,29 @@ def cmd_start(args) -> int:
         stdin=subprocess.DEVNULL,
         start_new_session=True,  # detach so closing the terminal does not kill it
     )
+    # m16: do not declare success until the service has proven it is up, so a
+    # serve that dies on a bad .env does not leave a stale pid file behind or
+    # print a false "started" message.
+    url, bearer = _api_config(args.env_file)
+    health_url = url.rstrip("/") + "/health"
+    auth = {"Authorization": "Bearer " + bearer}
+    deadline = time.time() + 15.0
+    up = False
+    while time.time() < deadline and proc.poll() is None:
+        try:
+            httpx.get(health_url, headers=auth, timeout=1.0)
+            up = True  # any HTTP reply means the service is listening
+            break
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.2)
+    if not up:
+        print(
+            "dream failed to start — the service did not come up; run "
+            "'uv run dream serve' in the foreground to see why",
+            file=sys.stderr,
+        )
+        return 1
     state.mkdir(parents=True, exist_ok=True)
     pid_file.write_text(str(proc.pid))
     print(f"started dream (pid {proc.pid})")

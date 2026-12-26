@@ -134,7 +134,12 @@ class ImageWorker:
     def cancel_event(self) -> threading.Event:
         return self._cancel
 
-    def run(self, spec: dict) -> WorkerResult:  # pragma: no cover - interface
+    def run(
+        self,
+        spec: dict,
+        on_start=None,
+        on_progress=None,
+    ) -> WorkerResult:  # pragma: no cover - interface
         raise NotImplementedError
 
     @staticmethod
@@ -206,7 +211,7 @@ class WorkerLauncher(ImageWorker):
             except Exception:
                 pass
 
-    def run(self, spec: dict) -> WorkerResult:
+    def run(self, spec: dict, on_start=None, on_progress=None) -> WorkerResult:
         fd, spec_path = tempfile.mkstemp(suffix=".json", prefix="dream-spec-")
         try:
             with os.fdopen(fd, "w") as f:
@@ -217,6 +222,10 @@ class WorkerLauncher(ImageWorker):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            # C1: hand the live pid to the engine so it can record it in
+            # state.json for crash recovery (the engine's on_start callback).
+            if on_start is not None:
+                on_start(self._proc.pid)
             result = WorkerResult()
             steps_seen = 0
             # Read the worker's JSON-line events until it closes stdout (exit).
@@ -226,6 +235,10 @@ class WorkerLauncher(ImageWorker):
                     continue
                 if event.type == "progress":
                     steps_seen = event.step
+                    # M1: hand the progress event to the engine so it can
+                    # persist step/total/eta on the job.
+                    if on_progress is not None:
+                        on_progress(event)
                 elif event.type == "done":
                     result.done = True
                     result.path = event.path

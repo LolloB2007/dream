@@ -9,7 +9,7 @@ models that were loaded before.
 This file is the working plan and the anchor for picking work back up after a
 context compaction. Keep the **Status** section current.
 
-Lorenzo's brief is the approved plan; do not wait for a yes. Stop only if
+The brief is the approved plan; do not wait for a yes. Stop only if
 something here is wrong or cannot work.
 
 ---
@@ -20,12 +20,12 @@ something here is wrong or cannot work.
   running Dream at the real oMLX server, never start a real image generation.
   Test against a fake oMLX server and a fake image worker. Read-only oMLX calls
   and reading oMLX/MFlux source are fine.
-- The real run happens at the end, by Lorenzo, via `scripts/acceptance.sh`.
+- The real run happens at the end, by the operator, via `scripts/acceptance.sh`.
 - Do not change `~/src/dream-tui` (read-only reference).
 - No graphical or terminal interface yet (a Mac window is a later task).
 - Nothing personal in code, tests, docs or commit history: no names, home
   paths, keys, or private projects. Invented prompts in tests. (Git author
-  metadata name/email is allowed — Lorenzo confirmed.)
+  metadata name/email is allowed — the owner confirmed.)
 - No secret in logs, error messages, process arguments or API replies.
 - Do not include or download model weights.
 - Code licence MIT. Python 3.11+ with uv. Deps: FastAPI, uvicorn, `mcp`,
@@ -53,7 +53,7 @@ dream/
   cli.py             # `dream` command: start/stop/submit/watch/list/save/cancel (HTTP client)
   mcp_server.py      # MCP server over stdio (FastMCP), thin API client
 scripts/
-  acceptance.sh      # Lorenzo's real-run script (asks first, writes a report, restores on interrupt)
+  acceptance.sh      # the real-run script (asks first, writes a report, restores on interrupt)
 tests/
   fake_omlx.py       # fake oMLX HTTP server (threaded), configurable behaviour
   fake_worker.py     # fake image worker (JSON-line protocol), configurable via spec.simulate
@@ -128,7 +128,7 @@ Cleared on restore/finish. On startup, if `worker_pid` is set and alive, kill it
 
 ### File naming
 
-`YYYYMMDD-HHMMSS-<seed>.png` — date, time and seed, never the prompt. Drafts
+`<job-id>.png` (the job's uuid hex) — never the prompt. Drafts
 live in `state_dir/drafts/`; on save the file is moved to `output_dir/`. The
 prompt is never embedded in the image (worker sets metadata embedding off).
 
@@ -472,4 +472,4 @@ Each step tested and committed on `feat/dream`.
   even if the active request is for a model it is not unloading.
 - ETA is estimated from recent step durations (steps slow as the fanless Mac
   heats up, ~14→21 s in `final`).
-- The real run has **not** happened yet; `scripts/acceptance.sh` is for Lorenzo.
+- The real run has **not** happened yet; `scripts/acceptance.sh` is run by the operator.

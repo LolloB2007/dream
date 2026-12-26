@@ -112,7 +112,7 @@ finished job returns the file path.
 States: `queued` → (`writing_prompt`) → `unloading` → `generating` →
 `done` | `failed` | `cancelled`. `saved` (0/1) is orthogonal to the state.
 
-Images are named `YYYYMMDD-HHMMSS-<seed>.png` — never the prompt. Unsaved
+Images are named `<job-id>.png` (the job's uuid hex) — never the prompt. Unsaved
 drafts live in the state directory (`DREAM_STATE_DIR`, default `~/.dream`)
 and are deleted after `draft_retention_days` (default 7, `0` = never). On
 save the file moves to `DREAM_OUTPUT_DIR`. Saved images are never deleted by

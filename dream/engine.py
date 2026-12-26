@@ -40,6 +40,7 @@ import os
 import random
 import shutil
 import signal
+import subprocess
 import threading
 import time
 import uuid
@@ -112,6 +113,9 @@ class DreamEngine:
         self._current_job_id = ""
         self._current_worker = None
         self._state_file = settings.state_dir / "state.json"
+        # Recorded models for the run in flight, so the worker-start callback
+        # can rewrite state.json with the live worker pid (C1).
+        self._run_recorded: list[str] = []
         # Timeouts as instance attributes so tests can shorten them.
         self.unload_confirm_timeout = UNLOAD_CONFIRM_TIMEOUT
         self.worker_gone_timeout = WORKER_GONE_TIMEOUT
@@ -199,6 +203,10 @@ class DreamEngine:
         A queued job is removed from the queue and marked cancelled. A job that
         is already generating gets a cancel flag *and* its worker is signalled
         to stop; it is still marked cancelled here. Terminal jobs are untouched.
+
+        The state transition is a conditional UPDATE (m7): if the processing
+        thread finished the job between the read and the write, the cancel does
+        not apply and returns False instead of clobbering DONE.
         """
         job = self.store.get(job_id)
         if job is None or job.state.is_terminal:
@@ -212,7 +220,11 @@ class DreamEngine:
                 self._current_worker.request_cancel()
         job.state = JobState.CANCELLED
         job.updated_at = time.time()
-        self.store.update(job)
+        if not self.store.update_if_active(job):
+            # The job reached a terminal state in the meantime; we did not
+            # cancel it.
+            return False
+        self._run_hook(job)
         return True
 
     def list(self, limit: int = 100) -> list[Job]:
@@ -238,11 +250,21 @@ class DreamEngine:
         src = Path(job.path)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         dst = self.output_dir / src.name
-        shutil.move(str(src), str(dst))
+        try:
+            shutil.move(str(src), str(dst))
+        except FileNotFoundError:
+            # The draft was pruned (cleanup_drafts) or removed between the read
+            # and the move (m6): a 400, not an unhandled 500.
+            raise DreamError(
+                f"job {job_id} has no image to save (the draft file is gone)"
+            )
         job.path = str(dst)
         job.saved = True
         job.updated_at = time.time()
-        self.store.update(job)
+        if not self.store.update_if_unsaved(job):
+            # Another save won the race (m7); return the stored version.
+            current = self.store.get(job_id)
+            return current if current is not None else job
         return job
 
     def delete(self, job_id: str) -> None:
@@ -263,7 +285,12 @@ class DreamEngine:
             if job_id in self._queue:
                 self._queue.remove(job_id)
             self._cancel_flags.discard(job_id)
-        self.store.delete(job_id)
+        if not self.store.delete_if_unsaved(job_id):
+            # The job became saved (or was already deleted) between the read
+            # and the delete (m7). Refuse only if it is now saved.
+            current = self.store.get(job_id)
+            if current is not None and current.saved:
+                raise JobSavedError(f"job {job_id} is saved and cannot be deleted")
 
     # --- processing thread ---
 
@@ -313,6 +340,9 @@ class DreamEngine:
         memory_on = self.settings.memory.enabled and self.omlx is not None
         if memory_on:
             recorded, fail_reason = self._begin_run(first_job_id)
+        # Remember the recorded list so the worker-start callback can rewrite
+        # state.json with the live pid (C1).
+        self._run_recorded = recorded
         if fail_reason:
             # Memory setup failed (quiescence timeout, or unload did not take).
             # Fail the queued jobs; still run the restore so state is clean.
@@ -349,12 +379,15 @@ class DreamEngine:
         except OmlxError as exc:
             return [], f"could not read loaded models: {exc}"
         # Write the recorded list to disk BEFORE unloading, so a killed Dream
-        # restores them at the next start (brief step 7).
+        # restores them at the next start (brief step 7). The worker pid is
+        # filled in by _on_worker_start once the subprocess is up (C1).
         self._write_state(recorded, run_active=True)
         # Write prompts for queued jobs while the LLM is still loaded (brief
         # step 6: "write it before unloading where possible"). A job whose
         # prompt cannot be written is failed individually; the run continues.
         self._write_prompts(first_job_id)
+        # The first job of the run is now in the unload phase (m2).
+        self._set_state_if_active(first_job_id, JobState.UNLOADING)
         if not self._wait_for_quiescence():
             return recorded, "no idle window: oMLX never went quiet in time"
         # Unload each recorded model. A server without unload endpoints degrades
@@ -389,6 +422,10 @@ class DreamEngine:
             job = self.store.get(job_id)
             if job is None or job.state.is_terminal or job.prompt:
                 continue
+            # m2: mark the job as writing its prompt while the LLM works.
+            job.state = JobState.WRITING_PROMPT
+            job.updated_at = time.time()
+            self.store.update(job)
             try:
                 if job.edit_base_prompt:
                     job.prompt = self.prompt_writer.edit(
@@ -396,17 +433,76 @@ class DreamEngine:
                     )
                 else:
                     job.prompt = self.prompt_writer.write(job.description)
+                job.state = JobState.QUEUED
                 job.updated_at = time.time()
                 self.store.update(job)
             except Exception as exc:  # noqa: BLE001 - fail the job, keep the run
                 self._fail_job(job_id, f"prompt writing failed: {exc}")
+
+    def _write_prompt_midrun(self, job: Job) -> bool:
+        """Write the prompt for a job that arrived mid-run (M3).
+
+        The run already unloaded the LLM. Reload it (targeted load), write or
+        edit the prompt, then unload it again (quiescence + confirm) so memory
+        is still freed for the image. Returns True on success; the job is
+        failed (and False returned) on any error.
+        """
+        if self.prompt_writer is None or self.omlx is None:
+            self._fail_job(job.id, "prompt writing is not available (no prompt writer)")
+            return False
+        model_id = self.settings.omlx_model
+        # m2: WRITING_PROMPT while the LLM works.
+        job.state = JobState.WRITING_PROMPT
+        job.updated_at = time.time()
+        if not self.store.update_if_active(job):
+            return False  # already terminal
+        reloaded = False
+        try:
+            if model_id and not self.omlx.is_loaded(model_id):
+                self.omlx.load(model_id)
+                reloaded = True
+            if job.edit_base_prompt:
+                job.prompt = self.prompt_writer.edit(
+                    job.edit_base_prompt, job.edit_instruction
+                )
+            else:
+                job.prompt = self.prompt_writer.write(job.description)
+            job.updated_at = time.time()
+            if not self.store.update_if_active(job):
+                return False  # became terminal during the write
+        except Exception as exc:  # noqa: BLE001 - fail the job, keep the run
+            self._fail_job(job.id, f"prompt writing failed: {exc}")
+            return False
+        # If we had to reload the LLM, unload it again before generating so
+        # memory is still freed for the image.
+        if reloaded:
+            self._set_state_if_active(job.id, JobState.UNLOADING)
+            if not self._wait_for_quiescence():
+                self._fail_job(job.id, "no idle window: oMLX never went quiet in time")
+                return False
+            try:
+                self.omlx.unload(model_id)
+            except OmlxUnsupported:
+                pass
+            except OmlxError as exc:
+                self._fail_job(job.id, f"unload failed for {model_id}: {exc}")
+                return False
+            if not self._confirm_unloaded([model_id]):
+                self._fail_job(job.id, "model did not unload")
+                return False
+        return True
 
     def _end_run(self, recorded: list[str]) -> None:
         """Restore exactly the recorded models (once) and clear state.json.
 
         Skips any recorded model that is already loaded, so a model someone
         reloaded during the image is never loaded twice (brief step 8).
+
+        If a restore fails, state.json is kept (m9) so the next start retries
+        the restore through crash recovery; nothing is silently discarded and
+        nothing pretends to be logged (there is no logging infrastructure).
         """
+        restore_failed = False
         for model_id in recorded:
             try:
                 if not self.omlx.is_loaded(model_id):
@@ -414,16 +510,18 @@ class DreamEngine:
             except OmlxUnsupported:
                 continue
             except OmlxError:
-                # Best effort: a failed restore is logged by the caller's job
-                # state, but we never leave state.json behind.
-                pass
-        self._clear_state()
+                restore_failed = True
+        if not restore_failed:
+            self._clear_state()
 
     def _wait_for_quiescence(self) -> bool:
         """Wait until oMLX has had no active request for the grace period.
 
         Returns True if a quiet window was found, False on timeout or stop.
-        Never returns while a request is active (oMLX would abort it).
+        Never returns while a request is active (oMLX would abort it). If the
+        status endpoint errors, the active count is unknown and is treated as
+        *not* quiet (m8): Dream keeps waiting rather than risking an unload
+        mid-request.
         """
         deadline = time.time() + self.settings.memory.max_wait_seconds
         grace = self.settings.memory.grace_period_seconds
@@ -436,7 +534,7 @@ class DreamEngine:
             try:
                 active = self.omlx.active_requests()
             except OmlxError:
-                active = 0  # cannot tell; assume quiet rather than block forever
+                active = None  # cannot tell; do NOT assume quiet
             now = time.time()
             if active == 0:
                 if quiet_since is None:
@@ -444,7 +542,8 @@ class DreamEngine:
                 elif now - quiet_since >= grace:
                     return True
             else:
-                quiet_since = None  # a request became active; reset the timer
+                # Active request, or unknown: reset the quiet timer.
+                quiet_since = None
             time.sleep(POLL_INTERVAL)
 
     def _confirm_unloaded(self, model_ids: list[str]) -> bool:
@@ -462,20 +561,42 @@ class DreamEngine:
             time.sleep(POLL_INTERVAL)
         return False
 
-    def _write_state(self, recorded: list[str], run_active: bool) -> None:
-        worker_pid = 0
-        if self.worker is not None and self.worker.pid is not None:
-            worker_pid = self.worker.pid
+    def _write_state(
+        self,
+        recorded: list[str],
+        run_active: bool,
+        worker_pid: int = 0,
+        worker_started_at: float = 0.0,
+    ) -> None:
         state = {
             "run_active": run_active,
             "recorded_models": recorded,
             "worker_pid": worker_pid,
+            "worker_started_at": worker_started_at,
         }
         try:
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
             self._state_file.write_text(json.dumps(state))
         except OSError:
             pass  # never let state persistence crash the run
+
+    def _on_worker_start(self, pid: int | None) -> None:
+        """Rewrite state.json with the live worker pid once the subprocess is up.
+
+        This is the C1 fix: _begin_run writes state before the worker exists
+        (pid 0), so without this callback a crash mid-image would leave no pid
+        to kill. Called by the worker via the ``on_start`` hook right after
+        Popen. Only written when memory handling is on (m10): with memory off
+        there is no state.json to recover from.
+        """
+        if not (self.settings.memory.enabled and self.omlx is not None):
+            return
+        self._write_state(
+            self._run_recorded,
+            run_active=True,
+            worker_pid=pid or 0,
+            worker_started_at=time.time() if pid else 0.0,
+        )
 
     def _clear_state(self) -> None:
         try:
@@ -491,6 +612,10 @@ class DreamEngine:
         models and the worker's PID. Restore the models and make sure no worker
         is left running (brief: "Dream is killed during an image and started
         again: models are restored, and no worker is left running").
+
+        Model restore is skipped when ``memory.enabled`` is false (m10): with
+        memory off there is nothing to hand back. The orphaned worker is still
+        killed, because a stray image process holds memory regardless.
         """
         if not self._state_file.exists():
             return
@@ -506,7 +631,8 @@ class DreamEngine:
         worker_pid = int(state.get("worker_pid", 0) or 0)
         if worker_pid:
             self._kill_worker(worker_pid)
-        if self.omlx is not None and recorded:
+        memory_on = self.settings.memory.enabled and self.omlx is not None
+        if memory_on and recorded:
             for model_id in recorded:
                 try:
                     if not self.omlx.is_loaded(model_id):
@@ -516,8 +642,33 @@ class DreamEngine:
         self._clear_state()
 
     @staticmethod
+    def _is_dream_worker(pid: int) -> bool:
+        """True if the process with this pid looks like a Dream image worker.
+
+        Guards against killing an unrelated process whose pid was recycled by
+        the OS (m11): the command line must mention the worker script.
+        """
+        try:
+            out = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if out.returncode != 0:
+            return False
+        return "mflux_worker" in out.stdout
+
+    @staticmethod
     def _kill_worker(pid: int) -> None:
-        """Terminate then kill an orphaned worker process; ignore if already gone."""
+        """Terminate then kill an orphaned worker process; ignore if already gone.
+
+        Only kills the pid if it still looks like a Dream worker (m11).
+        """
+        if not DreamEngine._is_dream_worker(pid):
+            return
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
@@ -538,10 +689,15 @@ class DreamEngine:
     def _process_job(self, job: Job) -> None:
         """Ensure the prompt, run the worker, and record the outcome."""
         if not job.prompt:
-            # Prompt writing (description/change) arrives in a later step; until
-            # then a job must carry a finished prompt.
-            self._fail_job(job.id, "prompt writing is not available yet")
-            return
+            # A job that arrived mid-run (after the LLM was unloaded) gets its
+            # prompt written here (M3); run-start jobs were written by
+            # _write_prompts before the unload.
+            if not self._write_prompt_midrun(job):
+                return
+            fresh = self.store.get(job.id)
+            if fresh is None or fresh.state.is_terminal:
+                return
+            job = fresh
         job.state = JobState.GENERATING
         job.updated_at = time.time()
         self.store.update(job)
@@ -549,11 +705,33 @@ class DreamEngine:
         with self._lock:
             self._current_job_id = job.id
             self._current_worker = self.worker
+        # Recent per-step durations, for the ETA (M1).
+        recent_steps: deque[float] = deque(maxlen=5)
+
+        def on_progress(event) -> None:
+            current = self.store.get(job.id)
+            if current is None or current.state.is_terminal:
+                return
+            if event.step_seconds > 0:
+                recent_steps.append(event.step_seconds)
+            current.step = event.step
+            current.total_steps = event.total
+            if recent_steps and event.total > event.step:
+                avg = sum(recent_steps) / len(recent_steps)
+                current.eta_seconds = (event.total - event.step) * avg
+            current.updated_at = time.time()
+            # Conditional write (m7): never clobber a terminal state.
+            self.store.update_if_active(current)
+
         if self.worker is None:
             result = WorkerResult(error="no image worker configured")
         else:
             self.worker.reset_cancel()
-            result = self.worker.run(spec)
+            result = self.worker.run(
+                spec,
+                on_start=self._on_worker_start,
+                on_progress=on_progress,
+            )
         with self._lock:
             self._current_job_id = ""
             self._current_worker = None
@@ -570,7 +748,8 @@ class DreamEngine:
             current.state = JobState.FAILED
             current.error = result.error
         current.updated_at = time.time()
-        self.store.update(current)
+        if self.store.update_if_active(current):
+            self._run_hook(current)
 
     def _build_spec(self, job: Job) -> dict:
         m = self.settings.mode(job.mode)
@@ -597,7 +776,8 @@ class DreamEngine:
         job.state = JobState.FAILED
         job.error = reason
         job.updated_at = time.time()
-        self.store.update(job)
+        if self.store.update_if_active(job):
+            self._run_hook(job)
 
     def _fail_queued(self, reason: str) -> None:
         with self._lock:
@@ -605,6 +785,41 @@ class DreamEngine:
             self._queue.clear()
         for job_id in ids:
             self._fail_job(job_id, reason)
+
+    def _run_hook(self, job: Job) -> None:
+        """Run the configured DREAM_HOOK command when a job ends (M2).
+
+        Fire-and-forget: the hook must never block or crash the engine. The
+        job id, status, path and error are passed as environment variables.
+        """
+        hook = self.settings.hook
+        if not hook:
+            return
+        env = os.environ.copy()
+        env["DREAM_JOB_ID"] = job.id
+        env["DREAM_JOB_STATUS"] = job.state.value
+        env["DREAM_JOB_PATH"] = job.path or ""
+        env["DREAM_JOB_ERROR"] = job.error or ""
+        try:
+            subprocess.Popen(
+                hook,
+                shell=True,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError:
+            pass  # a broken hook must never break the engine
+
+    def _set_state_if_active(self, job_id: str, state: JobState) -> None:
+        """Set a job's state only while it is not terminal (m2 helper)."""
+        job = self.store.get(job_id)
+        if job is None or job.state.is_terminal:
+            return
+        job.state = state
+        job.updated_at = time.time()
+        self.store.update_if_active(job)
 
     # --- internals ---
 

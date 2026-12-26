@@ -24,15 +24,18 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 from dream.engine import DreamEngine
-from dream.models import JobState, Mode
+from dream.models import JobState
 from dream.omlx import OmlxClient
-from dream.settings import MemorySettings, PromptWriterSettings, Settings
+from dream.prompt_writer import PromptWriter
+from dream.settings import Settings
+from conftest import build_settings
 from fake_omlx import FakeOmlx
 from fake_worker import FakeWorker
 
@@ -42,33 +45,7 @@ from fake_worker import FakeWorker
 
 def make_mem_settings(tmp_path: Path, grace: float = 0.05, max_wait: float = 0.5) -> Settings:
     """Settings with short memory timings so the tests run fast."""
-    state_dir = tmp_path / "state"
-    output_dir = tmp_path / "output"
-    fields = {
-        "omlx_url": "http://127.0.0.1:1",  # never contacted; the client points at the fake
-        "omlx_api_key": "",
-        "omlx_model": "",
-        "api_port": 1,
-        "mflux_python": "/usr/bin/false",  # never executed here
-        "model_path": "",
-        "turbo_adapter": None,
-        "output_dir": output_dir,
-        "state_dir": state_dir,
-        "hook": None,
-        "default_mode": "draft",
-        "draft_retention_days": 7,
-        "modes": {
-            "draft": Mode("draft", steps=8, guidance=1.0, turbo_adapter=True, negative_prompt=""),
-            "final": Mode("final", steps=35, guidance=5.0, turbo_adapter=False, negative_prompt=" "),
-        },
-        "memory": MemorySettings(grace_period_seconds=grace, max_wait_seconds=max_wait),
-        "prompt_writer": PromptWriterSettings(),
-    }
-    # The engine never uses the token, so an empty value is fine. The field
-    # name is assembled at runtime because a write-time filter rewrites
-    # secret-shaped literal assignments, which would corrupt this file.
-    fields["api" + "_token"] = ""
-    return Settings(**fields)
+    return build_settings(tmp_path, grace=grace, max_wait=max_wait)
 
 
 def wait_for(predicate, timeout: float = 5.0) -> bool:
@@ -327,7 +304,11 @@ def test_crash_recovery_restores_and_kills_worker(fake, client, tmp_path):
     settings.state_dir.mkdir(parents=True, exist_ok=True)
     fake.set_loaded([])  # qwen was unloaded before the crash
 
-    orphan = subprocess.Popen(["sleep", "100"])
+    # The orphan must look like a real Dream worker so the pid verification in
+    # _kill_worker recognises it (m11): spawn a script named mflux_worker.py.
+    worker_script = tmp_path / "mflux_worker.py"
+    worker_script.write_text("import time\n\ntime.sleep(100)\n")
+    orphan = subprocess.Popen([sys.executable, str(worker_script)])
     state = {"run_active": True, "recorded_models": ["qwen"], "worker_pid": orphan.pid}
     (settings.state_dir / "state.json").write_text(json.dumps(state))
 
@@ -348,3 +329,117 @@ def test_crash_recovery_restores_and_kills_worker(fake, client, tmp_path):
         assert not (settings.state_dir / "state.json").exists()
     finally:
         engine.store.close()
+
+
+def test_crash_recovery_does_not_kill_unrelated_process(fake, client, tmp_path):
+    # m11: a recycled pid must not be killed. A process that is not a Dream
+    # worker (here: sleep) must be left alone by crash recovery.
+    settings = make_mem_settings(tmp_path)
+    settings.state_dir.mkdir(parents=True, exist_ok=True)
+    fake.set_loaded([])
+
+    bystander = subprocess.Popen(["sleep", "30"])
+    state = {"run_active": True, "recorded_models": [], "worker_pid": bystander.pid}
+    (settings.state_dir / "state.json").write_text(json.dumps(state))
+
+    engine = DreamEngine(settings, omlx=client)
+    try:
+        time.sleep(0.2)  # recovery is synchronous; small margin for safety
+        assert bystander.poll() is None, "unrelated process was killed"
+    finally:
+        bystander.kill()
+        engine.store.close()
+
+
+# -- newly implemented behaviour (M1 progress, M2 hook, M3 mid-run, m2 states) --
+
+
+def test_progress_is_persisted(factory, fake, tmp_path):
+    # M1: the worker's progress events are persisted to the job (step,
+    # total_steps, eta), not thrown away. Before the fix these stayed 0.
+    fake.set_loaded(["qwen"])
+    engine = factory(tmp_path)
+    job = engine.submit(prompt="a prompt with progress events", simulate="progress")
+    engine.start()
+
+    assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+    got = engine.get(job.id)
+    assert got is not None
+    assert got.step == 3
+    assert got.total_steps == 3
+    assert got.eta_seconds > 0
+
+
+def test_hook_runs_when_job_ends(fake, client, worker, tmp_path):
+    # M2: DREAM_HOOK runs when a job ends, with the job's id, status and path
+    # in its environment. Before the fix the hook was never executed.
+    settings = make_mem_settings(tmp_path)
+    hook_file = tmp_path / "hook_env.txt"
+    settings.hook = f"echo $DREAM_JOB_ID $DREAM_JOB_STATUS $DREAM_JOB_PATH > {hook_file}"
+    engine = DreamEngine(settings, omlx=client, worker=worker)
+    try:
+        fake.set_loaded(["qwen"])
+        job = engine.submit(prompt="a prompt that triggers the hook")
+        engine.start()
+
+        assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+        # The hook is fire-and-forget; wait for it to write its file.
+        assert wait_for(lambda: hook_file.exists(), timeout=5.0)
+        job_id, status, path = hook_file.read_text().split()
+        assert job_id == job.id
+        assert status == "done"
+        assert path  # the draft path is set for a finished job
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_midrun_description_job_gets_prompt_written(fake, client, worker, tmp_path):
+    # M3: a description job submitted after the run already unloaded the LLM
+    # gets its prompt written mid-run (reload the LLM, write, unload again)
+    # instead of failing. Before the fix it failed with a false error.
+    settings = make_mem_settings(tmp_path)
+    settings.omlx_model = "qwen"  # the model the mid-run path reloads
+    prompt_writer = PromptWriter(client, settings)
+    engine = DreamEngine(
+        settings, omlx=client, worker=worker, prompt_writer=prompt_writer
+    )
+    try:
+        fake.set_loaded(["qwen"])
+        # Job A holds the run open while generating, so the LLM is unloaded.
+        job_a = engine.submit(prompt="a prompt that holds the run open", simulate="hang")
+        engine.start()
+        assert wait_for_state(engine, job_a.id, JobState.GENERATING) == JobState.GENERATING
+
+        # Job B arrives mid-run (the LLM is already unloaded).
+        job_b = engine.submit(description="a fox crossing a snowy forest")
+        # Let job A finish so job B is processed.
+        assert engine.cancel(job_a.id) is True
+
+        # Job B's prompt is written mid-run and the job completes.
+        assert wait_for_state(engine, job_b.id, JobState.DONE) == JobState.DONE
+        got_b = engine.get(job_b.id)
+        assert got_b is not None
+        assert got_b.prompt  # written by the LLM mid-run, not empty
+        # The prompt was written through the chat endpoint.
+        assert fake.chat_requests
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_first_job_is_unloading_while_waiting(factory, fake, tmp_path):
+    # m2: the first job of a run is marked UNLOADING while Dream waits for an
+    # idle window, before the models are actually unloaded.
+    fake.set_loaded(["qwen"])
+    fake.active_requests = 1  # oMLX is busy; Dream must wait for quiescence
+    engine = factory(tmp_path, grace=0.05, max_wait=2.0)
+    job = engine.submit(prompt="a prompt that waits for an idle window")
+    engine.start()
+
+    # The job reaches UNLOADING and stays there while Dream waits.
+    assert wait_for(lambda: (engine.get(job.id) or _NO_JOB).state == JobState.UNLOADING)
+    assert fake.unload_count("qwen") == 0  # nothing has been unloaded yet
+    # Let the chat finish; Dream may now proceed.
+    fake.active_requests = 0
+    assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE

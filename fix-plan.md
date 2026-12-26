@@ -27,7 +27,7 @@ Source: code review (request-changes verdict). User decisions: M2 implement hook
 - **m16**: `cmd_start` writes pid file without verifying service came up. Fix: poll `/health` after spawn; remove pid file on failure.
 
 ### CP5: Docs fixes (M4, m1)
-- **M4**: Remove "Lorenzo" from docs/PLAN.md and scripts/acceptance.sh (public repo, plan forbids names in docs).
+- **M4**: Remove the personal name from docs/PLAN.md and scripts/acceptance.sh (public repo, plan forbids names in docs).
 - **m1**: Update README.md and PLAN.md file-naming section to say `<job-id>.png` (code is source of truth per user).
 
 ### CP6: Test + gitignore fixes (m3, m5, m13)

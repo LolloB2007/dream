@@ -68,7 +68,12 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
         if not incoming.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="missing bearer token")
         presented = incoming[len("Bearer "):]
-        if not hmac.compare_digest(presented, settings.api_token):
+        # Encode to bytes so a non-ASCII bearer header cannot raise TypeError
+        # (which would surface as a 500 instead of a 401). m12.
+        if not hmac.compare_digest(
+            presented.encode("utf-8", errors="surrogateescape"),
+            settings.api_token.encode("utf-8", errors="surrogateescape"),
+        ):
             raise HTTPException(status_code=401, detail="invalid token")
 
     auth = [Depends(require_auth)]

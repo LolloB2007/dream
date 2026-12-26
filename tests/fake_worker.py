@@ -24,7 +24,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from dream.worker import ImageWorker, WorkerResult
+from dream.worker import ImageWorker, WorkerEvent, WorkerResult
 
 
 class FakeWorker(ImageWorker):
@@ -37,7 +37,7 @@ class FakeWorker(ImageWorker):
         # Set by tests to make run() block until released (for race control).
         self._gate = None
 
-    def run(self, spec: dict) -> WorkerResult:
+    def run(self, spec: dict, on_start=None, on_progress=None) -> WorkerResult:
         self.calls.append(spec)
         simulate = spec.get("simulate", "")
         output_path = spec.get("output_path", "")
@@ -53,9 +53,19 @@ class FakeWorker(ImageWorker):
             return WorkerResult(error="hang timed out without cancel")
 
         if simulate == "progress":
-            for step in range(1, 4):
+            total = 3
+            for step in range(1, total + 1):
                 if self.cancel_event.is_set():
                     return WorkerResult(cancelled=True)
+                # M1: emit a progress event so the engine persists step/total/eta.
+                if on_progress is not None:
+                    on_progress(WorkerEvent(
+                        type="progress",
+                        step=step,
+                        total=total,
+                        elapsed=step * 0.01,
+                        step_seconds=0.01,
+                    ))
                 time.sleep(0.01)
             # fall through to success
 
