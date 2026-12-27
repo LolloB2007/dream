@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from dream.api import create_app
 from dream.engine import DreamEngine
+from dream.models import JobState
 from dream.settings import Settings
 from conftest import build_settings
 
@@ -150,6 +151,19 @@ def test_delete_unsaved_job(client):
 
 def test_delete_missing_job_is_404(client):
     assert client.delete("/jobs/nope", headers=auth()).status_code == 404
+
+
+def test_delete_generating_job_is_409(client, engine):
+    # Issue #1 item 9: the API refuses to delete a job the engine is
+    # generating with 409, instead of deleting the row under the worker.
+    job_id = client.post("/jobs", json={"prompt": "a test prompt"}, headers=auth()).json()["job_id"]
+    stored = engine.store.get(job_id)
+    stored.state = JobState.GENERATING
+    engine.store.update(stored)
+    response = client.delete(f"/jobs/{job_id}", headers=auth())
+    assert response.status_code == 409
+    # The job survived the refusal.
+    assert client.get(f"/jobs/{job_id}", headers=auth()).status_code == 200
 
 
 def test_save_without_image_is_400(client):

@@ -86,6 +86,27 @@ class JobSavedError(DreamError):
     """Attempted to delete a saved job; saved images are never deleted."""
 
 
+class JobActiveError(DreamError):
+    """Attempted to delete a job the engine is actively working on.
+
+    Issue #1 item 9: deleting a generating job removed the row but left the
+    worker running, making an image nobody asked for any more. Delete now
+    refuses while the engine is working on the job (writing its prompt,
+    unloading for it, or generating its image); cancel it first -- cancel
+    signals the worker and marks the job terminal, after which delete works.
+    """
+
+
+# Issue #1 item 9: job states in which the engine is actively working on the
+# job. Deleting in these states is refused (JobActiveError); queued and
+# terminal states stay deletable.
+_ACTIVE_JOB_STATES = (
+    JobState.WRITING_PROMPT,
+    JobState.UNLOADING,
+    JobState.GENERATING,
+)
+
+
 class DreamEngine:
     """Owns the job queue, the SQLite history and the draft/output folders."""
 
@@ -294,10 +315,19 @@ class DreamEngine:
 
         Unsaved drafts have their file removed; failed/cancelled/queued jobs
         just lose their record.
+
+        Issue #1 item 9: a job the engine is actively working on (writing its
+        prompt, unloading for it, or generating its image) is refused with
+        ``JobActiveError`` -- deleting it would not stop the worker. Cancel
+        it first; a cancelled job is terminal and can be deleted.
         """
         job = self._require(job_id)
         if job.saved:
             raise JobSavedError(f"job {job_id} is saved and cannot be deleted")
+        if job.state in _ACTIVE_JOB_STATES:
+            raise JobActiveError(
+                f"job {job_id} is {job.state.value}; cancel it before deleting"
+            )
         if job.path:
             try:
                 Path(job.path).unlink()

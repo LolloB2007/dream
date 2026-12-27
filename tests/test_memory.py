@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pytest
 
-from dream.engine import DreamEngine
+from dream.engine import DreamEngine, DreamError
 from dream.models import JobState
 from dream.omlx import OmlxClient, OmlxError
 from dream.prompt_writer import PromptWriter
@@ -821,3 +821,29 @@ def test_crash_recovery_keeps_state_when_omlx_unreachable(fake, client, tmp_path
         )
     finally:
         engine.store.close()
+
+
+def test_delete_generating_job_is_refused(factory, fake, tmp_path):
+    # Issue #1 item 9: deleting a job while it is generating must be refused.
+    # The row would vanish but the worker would keep running and make an image
+    # nobody asked for any more. Cancel first: a cancelled job is terminal, so
+    # it can be deleted afterwards.
+    fake.set_loaded(["qwen"])
+    engine = factory(tmp_path)
+    job = engine.submit(
+        prompt="a prompt that must not be deleted mid-image", simulate="hang"
+    )
+    engine.start()
+
+    assert wait_for_state(engine, job.id, JobState.GENERATING) == JobState.GENERATING
+    with pytest.raises(DreamError):
+        engine.delete(job.id)
+    # The job is untouched: still there, still generating.
+    assert engine.get(job.id).state == JobState.GENERATING
+
+    # Cancel first, let the run finish, then the delete goes through.
+    assert engine.cancel(job.id) is True
+    assert wait_for_state(engine, job.id, JobState.CANCELLED) == JobState.CANCELLED
+    assert wait_for_run_done(engine)
+    engine.delete(job.id)
+    assert engine.get(job.id) is None

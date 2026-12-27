@@ -16,7 +16,13 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
-from dream.engine import DreamEngine, DreamError, JobNotFound, JobSavedError
+from dream.engine import (
+    DreamEngine,
+    DreamError,
+    JobActiveError,
+    JobNotFound,
+    JobSavedError,
+)
 from dream.models import Job
 
 
@@ -151,6 +157,11 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
         except JobNotFound as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
         except JobSavedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        except JobActiveError as exc:
+            # Issue #1 item 9: the engine is working on this job; deleting it
+            # would not stop the worker. Cancel first, then delete.
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"job_id": job_id, "deleted": True}
 
