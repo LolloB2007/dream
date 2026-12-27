@@ -918,3 +918,60 @@ def test_omlx_error_answer_still_fails_the_run(worker, tmp_path):
     finally:
         engine.stop()
         engine.store.close()
+
+
+# -- issue #4 item 1: a stop keeps the queue, it does not fail it ---------
+
+
+def test_stop_during_quiet_wait_keeps_queue(factory, fake, tmp_path):
+    # Issue #4 item 1: a stop while Dream waits for oMLX to go quiet must not
+    # fail the run's jobs. The job stays queued so the next start picks it up,
+    # and the recorded models are restored (they were never unloaded).
+    fake.set_loaded(["qwen"])
+    fake.active_requests = 1  # oMLX never goes quiet
+    # max_wait is long so the stop lands well before the quiescence timeout.
+    engine = factory(tmp_path, grace=0.05, max_wait=5.0)
+    job = engine.submit(prompt="a prompt that waits for a quiet window")
+    engine.start()
+    # The run reaches the quiet wait: the first job is UNLOADING.
+    assert wait_for_state(engine, job.id, JobState.UNLOADING) == JobState.UNLOADING
+    engine.stop()
+    # The job stayed queued instead of being failed with "no idle window".
+    assert engine.get(job.id).state == JobState.QUEUED
+    # Nothing was unloaded (the quiet wait never completed), so the model is
+    # still loaded -- the restore is trivially satisfied.
+    assert fake.loaded_snapshot() == ["qwen"]
+    assert fake.unload_count("qwen") == 0
+
+
+def test_stop_during_prompt_writing_keeps_queue(fake, client, worker, tmp_path):
+    # Issue #4 item 1: a stop while a prompt is being written must not write
+    # the remaining prompts, and every unfinished job stays queued.
+    writer = _BlockingWriter()
+    settings = make_mem_settings(tmp_path)
+    engine = DreamEngine(settings, omlx=client, worker=worker, prompt_writer=writer)
+    try:
+        jobs = [
+            engine.submit(description=f"a fox in the snow number {i}")
+            for i in range(4)
+        ]
+        engine.start()
+        # The first prompt write is in progress (blocked inside the writer).
+        assert writer.entered.wait(timeout=5)
+        # Stop while the write is blocking. stop() joins the processing
+        # thread, which is parked inside the writer, so run it in a thread and
+        # release the write once the stop event is up.
+        stopper = threading.Thread(target=engine.stop)
+        stopper.start()
+        assert wait_for(lambda: engine._stop_event.is_set(), timeout=5)
+        writer.release.set()
+        stopper.join(timeout=10)
+        assert not stopper.is_alive()
+        # Only the first prompt was written; the loop stopped before the rest.
+        assert len(writer.written) == 1
+        # Every job stayed queued -- none was failed by the stop.
+        for j in jobs:
+            assert engine.get(j.id).state == JobState.QUEUED
+    finally:
+        engine.stop()
+        engine.store.close()

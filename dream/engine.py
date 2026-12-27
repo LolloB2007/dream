@@ -411,6 +411,14 @@ class DreamEngine:
         try:
             if memory_on:
                 recorded, fail_reason = self._begin_run(first_job_id)
+                # Issue #4 item 1: a stop during run setup (prompt writing or
+                # the quiet wait) is not a failure. Leave every unfinished job
+                # queued so the next start re-queues it. _begin_run moved the
+                # first job to UNLOADING; put it back to QUEUED. The finally
+                # still restores the recorded models.
+                if self._stop_event.is_set():
+                    self._set_state_if_active(first_job_id, JobState.QUEUED)
+                    return
             # Remember the recorded list so the worker-start callback can rewrite
             # state.json with the live pid (C1).
             self._run_recorded = recorded
@@ -540,6 +548,11 @@ class DreamEngine:
             # is no longer in self._queue; include it explicitly.
             job_ids = [first_job_id] + list(self._queue)
         for job_id in job_ids:
+            # Issue #4 item 1: a stop must not write further prompts. The job
+            # being written when the stop lands still finishes (the write is a
+            # blocking call), but the loop stops before starting the next one.
+            if self._stop_event.is_set():
+                break
             job = self.store.get(job_id)
             if job is None or job.state.is_terminal or job.prompt:
                 continue
