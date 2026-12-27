@@ -424,10 +424,21 @@ class DreamEngine:
         success. ``recorded_models`` is the list to restore at the end (possibly
         empty if nothing was loaded, or if the run could not proceed).
         """
+        # Issue #1 item 7: a previous run (or a crash recovery that could not
+        # reach oMLX) may still owe a restore. Read the pending models FIRST,
+        # so they are merged into this run's recorded list and cannot be
+        # overwritten and forgotten by the state.json write below.
+        pending = self._pending_restore()
         try:
             recorded = self.omlx.loaded_model_ids()
         except OmlxError as exc:
-            return [], f"could not read loaded models: {exc}"
+            # Unknown is not the same as unloaded. Hand the pending models
+            # back as the recorded list so the restore is retried at the end
+            # of the run instead of being lost.
+            return pending, f"could not read loaded models: {exc}"
+        for model_id in pending:
+            if model_id not in recorded:
+                recorded.append(model_id)
         # Write the recorded list to disk BEFORE unloading, so a killed Dream
         # restores them at the next start (brief step 7). The worker pid is
         # filled in by _on_worker_start once the subprocess is up (C1).
@@ -691,6 +702,21 @@ class DreamEngine:
         except OSError:
             pass
 
+    def _pending_restore(self) -> list[str]:
+        """Models a previous run/recovery still owes a restore (issue #1 item 7).
+
+        Reads state.json: while a run is active its recorded_models are the
+        models that must be loaded again. An empty list means nothing is owed.
+        """
+        try:
+            state = json.loads(self._state_file.read_text())
+        except (json.JSONDecodeError, OSError):
+            return []
+        if not isinstance(state, dict) or not state.get("run_active"):
+            return []
+        models = state.get("recorded_models", []) or []
+        return [m for m in models if isinstance(m, str)]
+
     def _recover_from_crash(self) -> None:
         """On startup, restore models and kill an orphaned worker from state.json.
 
@@ -718,14 +744,21 @@ class DreamEngine:
         if worker_pid:
             self._kill_worker(worker_pid)
         memory_on = self.settings.memory.enabled and self.omlx is not None
+        restore_ok = True
         if memory_on and recorded:
             for model_id in recorded:
                 try:
                     if not self.omlx.is_loaded(model_id):
                         self.omlx.load(model_id)
-                except (OmlxError, OmlxUnsupported):
-                    pass
-        self._clear_state()
+                except OmlxUnsupported:
+                    continue  # server lacks the endpoint: nothing to restore
+                except OmlxError:
+                    restore_ok = False
+        # Issue #1 item 7: keep state.json when the restore could not complete
+        # (oMLX unreachable or a load failed) so the next start retries it.
+        # Clearing it here would forget the models forever.
+        if restore_ok:
+            self._clear_state()
 
     def _recover_jobs(self) -> None:
         """Re-queue jobs interrupted by a restart (issue #1 item 3).

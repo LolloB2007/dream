@@ -729,3 +729,95 @@ def test_unexpected_worker_error_fails_job_and_keeps_queue(factory, fake, tmp_pa
     # The recorded model is restored exactly once.
     assert wait_for_run_done(engine)
     assert fake.loaded_snapshot() == ["qwen"]
+
+
+# -- issue #1 item 7: models to restore are not forgotten -------------------
+
+
+class _RestoreFailsOmlx:
+    """Wraps a real oMLX client; the restore load() fails once.
+
+    The first load of ``fail_model`` raises OmlxError (the end-of-run restore
+    fails); later loads succeed. Everything else delegates to the real client.
+    """
+
+    def __init__(self, inner, fail_model: str):
+        self._inner = inner
+        self._fail_model = fail_model
+        self._failed = False
+
+    def load(self, model_id):
+        if model_id == self._fail_model and not self._failed:
+            self._failed = True
+            raise OmlxError("restore failed: model server busy")
+        return self._inner.load(model_id)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_failed_restore_is_not_forgotten_by_next_run(fake, client, worker, tmp_path):
+    # Issue #1 item 7: when the end-of-run restore fails, state.json is kept,
+    # but the next run must not overwrite it with the models loaded at that
+    # moment — the pending model has to be restored before it is forgotten.
+    fake.set_loaded(["qwen"])
+    stub = _RestoreFailsOmlx(client, "qwen")
+    settings = make_mem_settings(tmp_path)
+    engine = DreamEngine(settings, omlx=stub, worker=worker)
+    try:
+        job = engine.submit(prompt="a prompt whose restore fails")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+        # The restore failed, so state.json is kept with the pending model.
+        assert wait_for(lambda: engine._state_file.exists())
+        state = json.loads(engine._state_file.read_text())
+        assert state["recorded_models"] == ["qwen"]
+
+        # The next run on the same engine: nothing is loaded at its start
+        # (the restore failed), so a plain recorded list would be empty and
+        # state.json would be overwritten — forgetting qwen. The pending
+        # model must be merged into the recorded list and restored. The stub
+        # fails only the first load, so this second restore succeeds.
+        job2 = engine.submit(prompt="a prompt in the second run")
+        assert wait_for_state(engine, job2.id, JobState.DONE) == JobState.DONE
+        assert wait_for_run_done(engine)
+        assert fake.loaded_snapshot() == ["qwen"]
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_crash_recovery_keeps_state_when_omlx_unreachable(fake, client, tmp_path):
+    # Issue #1 item 7: crash recovery must not clear state.json when oMLX
+    # could not be reached — the recorded models are still owed a restore.
+    settings = make_mem_settings(tmp_path)
+    settings.state_dir.mkdir(parents=True, exist_ok=True)
+
+    class _UnreachableOmlx:
+        def loaded_model_ids(self):
+            raise OmlxError("connection refused")
+
+        def is_loaded(self, model_id):
+            raise OmlxError("connection refused")
+
+        def load(self, model_id):
+            raise OmlxError("connection refused")
+
+        def unload(self, model_id):
+            raise OmlxError("connection refused")
+
+        def active_requests(self):
+            raise OmlxError("connection refused")
+
+    state = {"run_active": True, "recorded_models": ["qwen"], "worker_pid": 0}
+    (settings.state_dir / "state.json").write_text(json.dumps(state))
+
+    engine = DreamEngine(settings, omlx=_UnreachableOmlx())
+    try:
+        time.sleep(0.1)  # recovery is synchronous; small margin for safety
+        # The models were never restored, so state.json must survive.
+        assert (settings.state_dir / "state.json").exists(), (
+            "state.json was cleared although oMLX was unreachable"
+        )
+    finally:
+        engine.store.close()
