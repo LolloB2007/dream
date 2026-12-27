@@ -983,3 +983,34 @@ def test_stop_during_prompt_writing_keeps_queue(fake, client, worker, tmp_path):
     finally:
         engine.stop()
         engine.store.close()
+
+
+# -- issue #4 item 3: a mid-run default model is freed before the image ----
+
+
+def test_midrun_default_model_is_unloaded_before_image(fake, client, worker, tmp_path):
+    # Issue #4 item 3: with an empty omlx_model, a mid-run prompt makes oMLX
+    # load its DEFAULT model. The mid-run path does not clean it up (Dream did
+    # not name a model to reload, so `reloaded` stays False), so the pre-image
+    # check must free it: the image must never start with it in memory.
+    fake.set_loaded([])
+    fake.default_chat_model = "default-model"
+    engine = _make_engine_with_writer(tmp_path, client, worker, omlx_model="")
+    try:
+        # A holds the run open so B arrives mid-run (after the run-start unload).
+        job_a = engine.submit(prompt="a prompt that holds the run open", simulate="hang")
+        engine.start()
+        assert wait_for_state(engine, job_a.id, JobState.GENERATING) == JobState.GENERATING
+        # B arrives mid-run: chat writes its prompt and oMLX loads its default
+        # model (omlx_model is empty, so Dream never named it).
+        job_b = engine.submit(description="a fox in the snow")
+        # Finish A so B is processed.
+        assert engine.cancel(job_a.id) is True
+        # B's image is made ...
+        assert wait_for_state(engine, job_b.id, JobState.DONE) == JobState.DONE
+        # ... and the default model was freed before it by the pre-image check.
+        assert fake.unload_count("default-model") >= 1
+        assert "default-model" not in fake.loaded_snapshot()
+    finally:
+        engine.stop()
+        engine.store.close()
