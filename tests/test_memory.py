@@ -709,3 +709,23 @@ def test_cancel_during_reset_cancel_race_sticks(fake, client, tmp_path):
     finally:
         engine.stop()
         engine.store.close()
+
+
+def test_unexpected_worker_error_fails_job_and_keeps_queue(factory, fake, tmp_path):
+    # Issue #1 item 6: an unexpected error inside worker.run (e.g. the
+    # configured python is missing, so the subprocess cannot start) must fail
+    # that one job with the reason, restore the recorded models, and keep the
+    # processing thread alive so the next job still runs.
+    fake.set_loaded(["qwen"])
+    engine = factory(tmp_path)
+    bad = engine.submit(prompt="a prompt that crashes the worker", simulate="crash")
+    good = engine.submit(prompt="a prompt that still runs", simulate="success")
+    engine.start()
+    # The crashing job is failed with the reason, not left generating.
+    assert wait_for_state(engine, bad.id, JobState.FAILED) == JobState.FAILED
+    assert "unexpected error" in engine.get(bad.id).error
+    # The thread survived: the next job still ran.
+    assert wait_for_state(engine, good.id, JobState.DONE) == JobState.DONE
+    # The recorded model is restored exactly once.
+    assert wait_for_run_done(engine)
+    assert fake.loaded_snapshot() == ["qwen"]

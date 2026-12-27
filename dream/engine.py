@@ -321,7 +321,13 @@ class DreamEngine:
             job_id = self._wait_for_job()
             if job_id is None:
                 continue
-            self._run_once(job_id)
+            try:
+                self._run_once(job_id)
+            except Exception:  # noqa: BLE001 - item 6: never end the thread
+                # Last-resort guard: _run_once fails jobs and restores models
+                # in its own handlers; if something still slips through, keep
+                # the processing thread alive rather than ending it.
+                pass
 
     def _wait_for_job(self) -> str | None:
         """Block until a non-cancelled job is queued or the engine stops."""
@@ -356,41 +362,58 @@ class DreamEngine:
         queue is empty again. Models are unloaded once at the start and restored
         once at the end, no matter how many jobs the run processes or how each
         one ends (success, failure, cancel, timeout).
+
+        Issue #1 item 6: an unexpected error while processing a job (e.g. the
+        configured python is missing, so the worker subprocess cannot start)
+        fails that one job with the reason and lets the next job run. The
+        recorded models are restored in a ``finally`` so they come back even
+        when a job blows up, and the processing thread is never ended by a
+        job's error.
         """
         recorded: list[str] = []
         fail_reason = ""
         memory_on = self.settings.memory.enabled and self.omlx is not None
-        if memory_on:
-            recorded, fail_reason = self._begin_run(first_job_id)
-        # Remember the recorded list so the worker-start callback can rewrite
-        # state.json with the live pid (C1).
-        self._run_recorded = recorded
-        if fail_reason:
-            # Memory setup failed (quiescence timeout, or unload did not take).
-            # Fail the queued jobs; still run the restore so state is clean.
-            self._fail_job(first_job_id, fail_reason)
-            self._fail_queued(fail_reason)
+        try:
+            if memory_on:
+                recorded, fail_reason = self._begin_run(first_job_id)
+            # Remember the recorded list so the worker-start callback can rewrite
+            # state.json with the live pid (C1).
+            self._run_recorded = recorded
+            if fail_reason:
+                # Memory setup failed (quiescence timeout, or unload did not take).
+                # Fail the queued jobs; the finally still runs the restore.
+                self._fail_job(first_job_id, fail_reason)
+                self._fail_queued(fail_reason)
+                return
+            current = first_job_id
+            while current is not None:
+                job = self.store.get(current)
+                if (
+                    job is not None
+                    and not job.state.is_terminal
+                    and current not in self._cancel_flags
+                ):
+                    try:
+                        self._process_job(job)
+                    except Exception as exc:  # noqa: BLE001 - item 6
+                        # One bad job must not end the run or the thread: fail
+                        # this job with the reason and let the next one run.
+                        self._fail_job(job.id, f"unexpected error: {exc}")
+                self._cancel_flags.discard(current)
+                if self._stop_event.is_set():
+                    # A stop was requested between jobs: leave the remaining jobs
+                    # queued (do NOT fail them) so the next start re-queues them
+                    # (item 3); the finally restores the recorded models.
+                    break
+                current = self._next_job()
+        except Exception as exc:  # noqa: BLE001 - item 6: keep the thread alive
+            # An unexpected error in the run setup (or elsewhere) must not end
+            # the processing thread. Fail the job(s) and restore in the finally.
+            self._fail_job(first_job_id, f"unexpected error: {exc}")
+            self._fail_queued(f"unexpected error: {exc}")
+        finally:
             if memory_on:
                 self._end_run(recorded)
-            return
-        current = first_job_id
-        while current is not None:
-            job = self.store.get(current)
-            if (
-                job is not None
-                and not job.state.is_terminal
-                and current not in self._cancel_flags
-            ):
-                self._process_job(job)
-            self._cancel_flags.discard(current)
-            if self._stop_event.is_set():
-                # A stop was requested between jobs: leave the remaining jobs
-                # queued (do NOT fail them) so the next start re-queues them
-                # (item 3); just restore the recorded models below.
-                break
-            current = self._next_job()
-        if memory_on:
-            self._end_run(recorded)
 
     # --- memory orchestration ---
 

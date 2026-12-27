@@ -45,6 +45,12 @@ class FakeWorker(ImageWorker):
         if simulate == "fail":
             return WorkerResult(error="simulated worker failure")
 
+        if simulate == "crash":
+            # Issue #1 item 6: simulate an unexpected error inside run() (e.g.
+            # the configured python is missing, so Popen would raise). The
+            # engine must fail that job and keep its processing thread alive.
+            raise RuntimeError("simulated worker crash")
+
         if simulate == "hang":
             # Block until cancelled (or the hang timeout, as a safety net).
             self.cancel_event.wait(timeout=self.hang_timeout)
