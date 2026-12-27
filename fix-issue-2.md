@@ -93,9 +93,23 @@ Document it in `.env.example` and the README. Do not hard-code a model name.
 
 ## Step 2 — New order in the engine
 
+**Builds on issue #4, already committed on this branch.** Three engine changes
+landed before this step; the new order must build on them, not duplicate them:
+- **Item 1 — a stop keeps the queue** (commit `3a6fde8`). `_write_prompts` stops
+  before starting the next prompt, and `_run_once` puts the first job back to
+  QUEUED instead of failing it when a stop lands during run setup. The new
+  order's prompt-writing step must keep this: a stop leaves jobs QUEUED and
+  fails nothing.
+- **Items 2 and 3 — `_unload_before_image`** (commits `71ccf37`, `90f304d`).
+  Before every image the engine reads what oMLX actually has loaded, waits for a
+  quiet window, unloads and confirms; on a quiet timeout it fails the job and
+  never unloads. This is the guarantee that no model is loaded while an image is
+  made — the new order relies on it rather than adding a second mechanism.
+
 **Current:** `_begin_run` records loaded models, writes `state.json`, writes
 prompts (with the chat model still loaded), then unloads everything recorded
-plus anything the chat request loaded, then makes images, then restores.
+plus anything the chat request loaded, then makes images — each image preceded
+by `_unload_before_image` — then restores.
 
 **Desired:** follow the order above when `DREAM_PROMPT_MODEL` is set and differs
 from the chat model:
@@ -108,12 +122,16 @@ from the chat model:
 - `state.json` must also cover a crash while the prompt model is loaded: at the
   next start, unload it, then restore the recorded models.
 - If every job already has a finished prompt, skip the load/write/unload steps.
+- A stop during prompt writing keeps the queue (issue #4 item 1): the jobs stay
+  QUEUED, nothing is failed, and the prompt model is unloaded.
 
 **Failing tests first (the issue's "Done when"):**
 - Exact order of calls for: one description; three queued descriptions; a mix of
   descriptions and finished prompts; a description that arrives mid-run.
 - In every one, at most one model is loaded at any moment, and none while an
   image is made.
+- A stop during prompt writing in the new order leaves the jobs QUEUED and fails
+  nothing (issue #4 item 1 behaviour preserved).
 - With `DREAM_PROMPT_MODEL` empty, all existing tests still pass unchanged.
 
 **Implementation:**
@@ -122,6 +140,11 @@ from the chat model:
   from `omlx_model`; keep the old order when it is empty.
 - Record/restore the prompt model correctly (loaded-before-run → restore; else
   never loaded after).
+- Keep `_unload_before_image` (issue #4 items 2 and 3) as the per-image guard:
+  step 5 unloads the prompt model, and the guard catches anything a mid-run
+  prompt write reloads before the next image starts.
+- Keep the stop-keeps-queue behaviour (issue #4 item 1) in the new prompt-writing
+  step.
 
 **Commit:** `feat(engine): load the prompt model around prompt writing`
 
