@@ -56,6 +56,53 @@ signal.signal(signal.SIGTERM, handle)
 time.sleep(60)
 """
 
+# A fake worker that floods stderr (~300 KB) before crashing, the way a real
+# MFlux/PyTorch crash would (issue #1 item 8).
+NOISY_SCRIPT = """
+import sys
+for i in range(6000):
+    print("noise %d %s" % (i, "x" * 40), file=sys.stderr)
+print("CUDA error: the real failure", file=sys.stderr)
+sys.exit(134)
+"""
+
+# A fake worker that crashes with a short traceback on stderr (issue #1 item 8).
+CRASH_SCRIPT = """
+import sys
+print("Traceback (most recent call last):", file=sys.stderr)
+print("RuntimeError: segfault in the model", file=sys.stderr)
+sys.exit(134)
+"""
+
+
+def test_launcher_surfaces_stderr_tail_on_failure(tmp_path, spec):
+    # Issue #1 item 8: a crash must show more than "worker exited with code
+    # 134" — the last stderr lines are appended to the job's error.
+    launcher = WorkerLauncher(sys.executable, _script(tmp_path, CRASH_SCRIPT))
+    result = launcher.run(spec)
+    assert result.done is False
+    assert "worker exited with code 134" in result.error
+    assert "RuntimeError: segfault in the model" in result.error
+
+
+def test_launcher_large_stderr_does_not_block(tmp_path, spec):
+    # Issue #1 item 8: a worker writing ~300 KB to stderr must not hang on a
+    # full pipe. Run it in a thread so a regression fails instead of hanging
+    # the whole suite.
+    launcher = WorkerLauncher(sys.executable, _script(tmp_path, NOISY_SCRIPT))
+    box: dict = {}
+
+    def run() -> None:
+        box["result"] = launcher.run(spec)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=15)
+    assert not thread.is_alive(), "worker blocked on a full stderr pipe"
+    result = box["result"]
+    assert result.done is False
+    assert "the real failure" in result.error
+
 
 @pytest.fixture
 def spec(tmp_path: Path) -> dict:

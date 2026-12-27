@@ -36,8 +36,13 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+
+# How many of the worker's last stderr lines are kept to surface on failure
+# (issue #1 item 8).
+STDERR_TAIL_LINES = 20
 
 
 @dataclass
@@ -251,6 +256,25 @@ class WorkerLauncher(ImageWorker):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            # Issue #1 item 8: drain stderr concurrently. An unread stderr pipe
+            # fills up and blocks a worker that writes a lot to it, and the
+            # crash output is lost. Keep the last lines to surface on failure.
+            stderr_tail: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
+
+            def _drain_stderr(proc: subprocess.Popen) -> None:
+                stderr = proc.stderr
+                if stderr is None:
+                    return
+                try:
+                    for line in stderr:
+                        stderr_tail.append(line.rstrip("\n"))
+                except (ValueError, OSError):
+                    pass
+
+            drain_thread = threading.Thread(
+                target=_drain_stderr, args=(self._proc,), daemon=True
+            )
+            drain_thread.start()
             # C1: hand the live pid to the engine so it can record it in
             # state.json for crash recovery (the engine's on_start callback).
             if on_start is not None:
@@ -275,6 +299,9 @@ class WorkerLauncher(ImageWorker):
                 elif event.type == "error":
                     result.error = event.message
             exit_code = self._proc.wait()
+            # The process has exited, so stderr is at EOF and the drain thread
+            # finishes; give it a moment to collect the last lines.
+            drain_thread.join(timeout=5.0)
             # Confirm the process is gone before the engine starts the next one.
             self.confirm_gone(self._proc)
             # A worker Dream cancelled signals it with an "error: cancelled"
@@ -292,6 +319,15 @@ class WorkerLauncher(ImageWorker):
             elif exit_code == 0:
                 # Exited cleanly but never reported a done event: not success.
                 result.error = "worker exited without reporting done"
+            # Issue #1 item 8: surface the worker's stderr when it failed, so
+            # a crash shows more than "worker exited with code 134". The last
+            # lines are appended to the job's error.
+            if not result.done and not result.cancelled and result.error:
+                tail = [ln for ln in stderr_tail if ln.strip()]
+                if tail:
+                    result.error += (
+                        "\nworker stderr (last lines):\n" + "\n".join(tail)
+                    )
             result.steps_seen = steps_seen
             return result
         finally:

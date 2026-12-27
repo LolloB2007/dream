@@ -425,7 +425,7 @@ Tick an entry only after its commit lands **and** the full suite is green.
 
 - [x] Item 6: one unexpected error no longer stops the queue
 - [x] Item 7: models to restore are not forgotten
-- [ ] Item 8: worker stderr is drained and surfaced
+- [x] Item 8: worker stderr is drained and surfaced
 - [ ] Item 9: deleting a generating job is refused (or cancels first)
 - [ ] Item 10: the API validates input and protects the docs routes
 - [ ] Item 11: a finished prompt does not need oMLX
