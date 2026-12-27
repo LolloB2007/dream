@@ -18,10 +18,20 @@ in-flight requests, which is why Dream waits before unloading.
 
 from __future__ import annotations
 
+import time
+
 import httpx
 
 # Status codes that mean "this server does not implement the endpoint".
 _MISSING = {404, 405, 501}
+
+# oMLX answers 409 while it is still unloading the model a request names. That
+# passes within seconds, so the request is repeated for a short, limited time.
+BUSY_RETRY_SECONDS = 30.0
+BUSY_RETRY_INTERVAL = 0.5
+
+# Loading a large model can take minutes on a cold disk.
+LOAD_TIMEOUT = 300.0
 
 
 class OmlxError(Exception):
@@ -46,6 +56,14 @@ class OmlxUnreachable(OmlxError):
     """
 
 
+class OmlxNoMemory(OmlxError):
+    """oMLX has not enough free memory to load the model (HTTP 507)."""
+
+
+class OmlxTruncated(OmlxError):
+    """The model hit the token limit, so its answer is incomplete."""
+
+
 class OmlxClient:
     """Synchronous JSON client for one oMLX server."""
 
@@ -57,6 +75,8 @@ class OmlxClient:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         self._client = httpx.Client(base_url=self.base_url, headers=headers, timeout=timeout)
+        self.busy_retry_seconds = BUSY_RETRY_SECONDS
+        self.busy_retry_interval = BUSY_RETRY_INTERVAL
 
     def close(self) -> None:
         self._client.close()
@@ -66,6 +86,10 @@ class OmlxClient:
     def _json(self, method: str, path: str, *, allow_missing: bool = False, **kwargs) -> object:
         try:
             resp = self._client.request(method, path, **kwargs)
+            deadline = time.monotonic() + self.busy_retry_seconds
+            while resp.status_code == 409 and time.monotonic() < deadline:
+                time.sleep(self.busy_retry_interval)
+                resp = self._client.request(method, path, **kwargs)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             # Issue #1 item 11: the connection could not be established --
             # nothing is listening at the oMLX address. Raised as
@@ -82,6 +106,10 @@ class OmlxClient:
             if allow_missing:
                 raise OmlxUnsupported(f"oMLX does not support {method} {path}")
             raise OmlxError(f"oMLX endpoint {path} is missing (HTTP {resp.status_code})")
+        if resp.status_code == 507:
+            raise OmlxNoMemory("oMLX has not enough free memory to load the model")
+        if resp.status_code == 409:
+            raise OmlxError(f"oMLX is still busy with the model ({method} {path}, HTTP 409)")
         if resp.is_error:
             raise OmlxError(f"oMLX {method} {path} failed with HTTP {resp.status_code}")
         return resp.json()
@@ -132,7 +160,7 @@ class OmlxClient:
 
         Raises :class:`OmlxUnsupported` if the server has no load endpoint.
         """
-        self._json("POST", f"/v1/models/{model_id}/load", allow_missing=True)
+        self._json("POST", f"/v1/models/{model_id}/load", allow_missing=True, timeout=LOAD_TIMEOUT)
 
     # -- chat (used by the prompt writer) ---------------------------------
 
@@ -157,6 +185,12 @@ class OmlxClient:
             request_kwargs["timeout"] = timeout
         data = self._json("POST", "/v1/chat/completions", **request_kwargs)
         try:
-            return data["choices"][0]["message"]["content"]  # type: ignore[index]
+            choice = data["choices"][0]  # type: ignore[index]
+            content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise OmlxError("unexpected chat response shape") from exc
+        if choice.get("finish_reason") == "length":
+            raise OmlxTruncated("the model's answer was cut off at the token limit")
+        # The model's thinking arrives separately in ``reasoning_content``. It is
+        # never returned, stored or logged.
+        return content or ""

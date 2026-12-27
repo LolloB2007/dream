@@ -48,6 +48,15 @@ class FakeOmlx:
         # Models that are "still unloading": a chat request for one of them is
         # answered with HTTP 409 until it is removed (issue #2 step 3).
         self.unloading: set[str] = set()
+        # With a number here, a model leaves ``unloading`` after that many 409s.
+        self.busy_answers: int | None = None
+        # Models that do not fit: loading them is answered 507.
+        self.too_big: set[str] = set()
+        # Answers for the next chats, before ``chat_response`` is used.
+        self.chat_replies: list[str] = []
+        self.finish_reason = "stop"
+        # Called with the request body while the chat runs, outside the lock.
+        self.on_chat = None
         # Double-load guard violations (issue #2 step 7): a load that would
         # put two different models in memory at once. Empty unless a test (or
         # the engine) trips it.
@@ -130,6 +139,8 @@ class FakeOmlx:
             def do_POST(self) -> None:  # noqa: N802 (http.server naming)
                 length = int(self.headers.get("Content-Length", 0) or 0)
                 raw = self.rfile.read(length) if length else b""
+                if fake.on_chat is not None and self.path == "/v1/chat/completions":
+                    fake.on_chat(json.loads(raw))
                 with fake._lock:
                     auth = self.headers.get("Authorization", "")
                     if auth:
@@ -150,6 +161,9 @@ class FakeOmlx:
                         model_id = path.split("/")[-2]
                         fake.load_calls.append(model_id)
                         fake.call_log.append(("load", model_id))
+                        if model_id in fake.too_big:
+                            self._send(507, {"error": "not enough memory"})
+                            return
                         if self._refuse_double_load(model_id):
                             return
                         fake.loaded.add(model_id)
@@ -167,6 +181,10 @@ class FakeOmlx:
                         # still unloading is answered 409 (oMLX is busy
                         # unloading it); the client retries until it is not.
                         if effective in fake.unloading:
+                            if fake.busy_answers is not None:
+                                fake.busy_answers -= 1
+                                if fake.busy_answers <= 0:
+                                    fake.unloading.discard(effective)
                             self._send(409, {"error": f"model {effective!r} is unloading"})
                             return
                         # The real oMLX auto-loads a model on the first chat
@@ -181,9 +199,13 @@ class FakeOmlx:
                         fake.loaded.add(effective)
                         self._send(200, {
                             "choices": [{
+                                "finish_reason": fake.finish_reason,
                                 "message": {
                                     "role": "assistant",
-                                    "content": fake.chat_response,
+                                    "content": (
+                                        fake.chat_replies.pop(0)
+                                        if fake.chat_replies else fake.chat_response
+                                    ),
                                     "reasoning_content": fake.chat_reasoning,
                                 }
                             }]

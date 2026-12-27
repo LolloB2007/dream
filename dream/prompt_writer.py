@@ -14,7 +14,12 @@ entirely; when Hermes calls Dream it sends a finished prompt.
 
 from __future__ import annotations
 
+import re
+
 from dream.omlx import OmlxClient, OmlxError
+
+# Room for the model's thinking and its answer.
+MAX_TOKENS = 4096
 
 # The default system prompts. Both can be overridden in config.toml
 # ([prompt_writer] write_system_prompt / edit_system_prompt).
@@ -23,7 +28,8 @@ DEFAULT_WRITE_SYSTEM = (
     "plain-language description into ONE flowing English description of the "
     "image — concrete and specific, up to about {max_words} words. Follow exactly what "
     "they asked for; do not add people, objects or details they did not "
-    "mention. This model can render lettering: if the user wants text inside "
+    "mention. Keep the user's own words for what is in the picture, and do "
+    "not replace them with vaguer or softer ones. This model can render lettering: if the user wants text inside "
     "the image, put it in quotation marks exactly as it should appear. Reply "
     "with only the prompt — no title, no explanation, no lists, no quotes "
     "around the whole thing."
@@ -35,7 +41,9 @@ DEFAULT_EDIT_SYSTEM = (
     "instruction while keeping everything else the same — ONE flowing English "
     "description, concrete, up to about {max_words} words. Lettering stays in "
     "quotation marks exactly as it should appear. Do not add people or objects "
-    "the user did not ask for. Reply with only the new prompt."
+    "the user did not ask for. Keep the user's own words for what is in the "
+    "picture, and do not replace them with vaguer or softer ones. Reply with "
+    "only the new prompt."
 )
 
 
@@ -57,6 +65,17 @@ _REFUSAL_OPENERS = (
 )
 
 
+# Text in double quotation marks, straight or typographic. Single quotes are
+# left out: they cannot be told apart from apostrophes.
+_QUOTED = re.compile(r'"([^"\n]+)"|\u201c([^\u201d\n]+)\u201d|\u00ab([^\u00bb\n]+)\u00bb')
+
+
+def quoted_texts(text: str) -> list[str]:
+    """The texts a user put in double quotation marks, in order."""
+    found = ("".join(groups).strip() for groups in _QUOTED.findall(text))
+    return [t for t in dict.fromkeys(found) if t]
+
+
 class PromptWriter:
     """Writes and edits image prompts via the local LLM."""
 
@@ -74,7 +93,7 @@ class PromptWriter:
             {"role": "system", "content": system},
             {"role": "user", "content": description},
         ]
-        return self._chat(messages, pw.temperature)
+        return self._chat_keeping(messages, pw.temperature, quoted_texts(description))
 
     def edit(self, base_prompt: str, instruction: str) -> str:
         """Edit an existing prompt given an instruction (the "Change" feature).
@@ -93,14 +112,42 @@ class PromptWriter:
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]
-        return self._chat(messages, pw.temperature)
+        # Only new lettering must appear: in 'change "OPEN" to "CLOSED"' the
+        # first text is in the old prompt and is meant to go.
+        required = [t for t in quoted_texts(instruction) if t not in base_prompt]
+        return self._chat_keeping(messages, pw.temperature, required)
+
+    @property
+    def model(self) -> str:
+        """The model that writes prompts: the separate one, or the chat model."""
+        return self.settings.prompt_model or self.settings.omlx_model
+
+    def _chat_keeping(self, messages: list[dict], temperature: float, required: list[str]) -> str:
+        """Chat, and check that every required text is in the answer unchanged."""
+        text = self._chat(messages, temperature)
+        missing = [t for t in required if t not in text]
+        if not missing:
+            return text
+        listed = ", ".join(f'"{t}"' for t in missing)
+        retry = messages + [
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": (
+                f"This lettering is missing or changed: {listed}. Write the whole "
+                "prompt again with it in quotation marks, exactly as given."
+            )},
+        ]
+        text = self._chat(retry, temperature)
+        if any(t not in text for t in required):
+            raise ValueError("the model did not keep the text in quotation marks")
+        return text
 
     def _chat(self, messages: list[dict], temperature: float) -> str:
         try:
             reply = self.omlx.chat(
                 messages,
-                model=self.settings.omlx_model,
+                model=self.model,
                 temperature=temperature,
+                max_tokens=MAX_TOKENS,
                 timeout=self.settings.prompt_writer.timeout_seconds,
             )
         except OmlxError as exc:

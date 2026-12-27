@@ -7,7 +7,14 @@ from __future__ import annotations
 
 import pytest
 
-from dream.omlx import OmlxClient, OmlxUnreachable, OmlxUnsupported
+from dream.omlx import (
+    OmlxClient,
+    OmlxError,
+    OmlxNoMemory,
+    OmlxTruncated,
+    OmlxUnreachable,
+    OmlxUnsupported,
+)
 from fake_omlx import FakeOmlx
 
 
@@ -132,3 +139,38 @@ def test_chat_forwards_timeout(monkeypatch):
     finally:
         client.close()
     assert recorded.get("timeout") == 42.0
+
+# -- issue #2 steps 3 and 4 ------------------------------------------------
+
+
+def test_chat_retries_409_until_the_unload_is_over(client, fake):
+    client.busy_retry_interval = 0.01
+    fake.unloading.add("prompt-model")
+    fake.busy_answers = 3
+    assert client.chat([{"role": "user", "content": "hi"}], model="prompt-model")
+    assert len(fake.chat_requests) == 4
+
+
+def test_a_409_that_stays_is_an_error(client, fake):
+    client.busy_retry_seconds, client.busy_retry_interval = 0.05, 0.01
+    fake.unloading.add("prompt-model")
+    with pytest.raises(OmlxError, match="busy"):
+        client.chat([{"role": "user", "content": "hi"}], model="prompt-model")
+
+
+def test_507_is_reported_as_no_memory_and_not_retried(client, fake):
+    fake.too_big.add("huge")
+    with pytest.raises(OmlxNoMemory, match="memory"):
+        client.load("huge")
+    assert fake.load_count("huge") == 1
+
+
+def test_chat_returns_only_the_content(client, fake):
+    fake.chat_reasoning = "secret thoughts"
+    assert client.chat([{"role": "user", "content": "hi"}]) == fake.chat_response
+
+
+def test_a_cut_off_answer_is_an_error(client, fake):
+    fake.finish_reason = "length"
+    with pytest.raises(OmlxTruncated, match="cut off"):
+        client.chat([{"role": "user", "content": "hi"}])

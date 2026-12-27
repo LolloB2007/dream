@@ -376,3 +376,45 @@ def test_system_prompt_uses_configured_max_words(fake, client, tmp_path):
     pw.write("a harbour at dawn")
     system = fake.chat_requests[0]["messages"][0]["content"]
     assert "60" in system
+
+# -- issue #2 steps 4 and 5 ------------------------------------------------
+
+
+def _writer(client, tmp_path, **changes):
+    settings = make_settings(tmp_path)
+    for name, value in changes.items():
+        setattr(settings, name, value)
+    return PromptWriter(client, settings)
+
+
+def test_the_prompt_model_writes_when_it_is_set(fake, client, tmp_path):
+    _writer(client, tmp_path, omlx_model="chat", prompt_model="small").write("a fox")
+    assert fake.chat_requests[0]["model"] == "small"
+    assert fake.chat_requests[0]["max_tokens"] >= 1500
+
+
+def test_default_instructions_keep_the_users_words(fake, client, tmp_path):
+    writer = _writer(client, tmp_path)
+    writer.write("a fox")
+    writer.edit("a fox", "make it night")
+    for request in fake.chat_requests:
+        assert "own words" in request["messages"][0]["content"]
+
+
+def test_dropped_lettering_is_tried_once_more(fake, client, tmp_path):
+    fake.chat_replies = ["a shop sign", 'a shop with the sign "OPEN LATE"']
+    assert "OPEN LATE" in _writer(client, tmp_path).write('a shop, sign says "OPEN LATE"')
+    assert len(fake.chat_requests) == 2
+
+
+def test_lettering_dropped_twice_fails(fake, client, tmp_path):
+    fake.chat_replies = ["a shop sign", 'a sign "OPEN"']
+    with pytest.raises(ValueError, match="quotation marks"):
+        _writer(client, tmp_path).write("a shop, sign says \u201cOPEN LATE\u201d")
+    assert len(fake.chat_requests) == 2
+
+
+def test_an_edit_may_replace_old_lettering(fake, client, tmp_path):
+    fake.chat_replies = ['a shop with the sign "CLOSED"']
+    new = _writer(client, tmp_path).edit('a shop, sign "OPEN"', 'change "OPEN" to "CLOSED"')
+    assert "CLOSED" in new and len(fake.chat_requests) == 1
