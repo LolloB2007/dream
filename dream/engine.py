@@ -722,6 +722,45 @@ class DreamEngine:
             time.sleep(POLL_INTERVAL)
         return False
 
+    def _unload_before_image(self, job: Job) -> bool:
+        """Issue #4 items 2 and 3: free any loaded model before an image.
+
+        A mid-run prompt write reloads the chat model, and oMLX may load its
+        default model when none is named; a quiescence timeout in either path
+        leaves the model in memory. Before every image, ask oMLX what is
+        actually loaded (not what Dream loaded) and free it: wait for a quiet
+        window, unload, confirm. On a quiescence timeout, fail the job rather
+        than unload -- a request may still be active and would be cut off.
+        Returns True if the image may start, False if the job was failed.
+        """
+        if not (self.settings.memory.enabled and self.omlx is not None):
+            return True
+        try:
+            loaded = self.omlx.loaded_model_ids()
+        except OmlxUnreachable:
+            # Nothing is listening, so nothing is loaded; make the image.
+            return True
+        except OmlxError as exc:
+            self._fail_job(job.id, f"could not read loaded models: {exc}")
+            return False
+        if not loaded:
+            return True
+        if not self._wait_for_quiescence():
+            self._fail_job(job.id, "no idle window: oMLX never went quiet in time")
+            return False
+        for model_id in loaded:
+            try:
+                self.omlx.unload(model_id)
+            except OmlxUnsupported:
+                continue
+            except OmlxError as exc:
+                self._fail_job(job.id, f"unload failed for {model_id}: {exc}")
+                return False
+        if not self._confirm_unloaded(loaded):
+            self._fail_job(job.id, "model did not unload")
+            return False
+        return True
+
     def _write_state(
         self,
         recorded: list[str],
@@ -901,6 +940,13 @@ class DreamEngine:
             if fresh is None or fresh.state.is_terminal:
                 return
             job = fresh
+        # Issue #4 items 2 and 3: before every image, make sure no model is
+        # loaded. A mid-run prompt write can reload the chat model (or oMLX
+        # can load its default model), and a quiescence timeout there leaves
+        # it in memory. Free it now so an image never starts with a language
+        # model resident; if it cannot be freed, fail the job, do not generate.
+        if not self._unload_before_image(job):
+            return
         job.state = JobState.GENERATING
         job.updated_at = time.time()
         # Conditional write (issue #1 item 4): a cancel that landed while the

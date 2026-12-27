@@ -546,9 +546,12 @@ def test_status_error_after_prompt_write_fails_the_run(fake, client, worker, tmp
         engine.store.close()
 
 
-def test_midrun_quiescence_timeout_fails_job_and_queue_continues(fake, client, worker, tmp_path):
-    # A mid-run job whose quiet window never arrives must fail WITHOUT an unload
-    # and WITHOUT an image, and the next queued job must still run.
+def test_midrun_quiescence_timeout_fails_job_and_blocks_next_image(fake, client, worker, tmp_path):
+    # Issue #4 item 2: a mid-run job whose quiet window never arrives must
+    # fail WITHOUT an unload and WITHOUT an image. The next job must not start
+    # its image with the reloaded model still in memory: its pre-image check
+    # finds the model loaded, waits for a quiet window that never arrives, and
+    # fails it too instead of generating.
     fake.set_loaded(["qwen"])
     engine = _make_engine_with_writer(
         tmp_path, client, worker, omlx_model="qwen", grace=0.05, max_wait=0.3
@@ -570,8 +573,13 @@ def test_midrun_quiescence_timeout_fails_job_and_queue_continues(fake, client, w
         assert got_b is not None and "idle window" in (got_b.error or "")
         # B never reached the worker (no image for it).
         assert all(f"{job_b.id}.png" not in c["output_path"] for c in worker.calls)
-        # The next queued job still runs.
-        assert wait_for_state(engine, job_c.id, JobState.DONE) == JobState.DONE
+        # Issue #4 item 2: C must not start its image with B's reloaded model
+        # still loaded. Its pre-image check waits for a quiet window that never
+        # arrives, so C fails too -- no image is generated for it.
+        assert wait_for_state(engine, job_c.id, JobState.FAILED) == JobState.FAILED
+        got_c = engine.get(job_c.id)
+        assert got_c is not None and "idle window" in (got_c.error or "")
+        assert all(f"{job_c.id}.png" not in c["output_path"] for c in worker.calls)
         # B's reloaded model was never unloaded: only the run-start unload ran.
         assert fake.unload_count("qwen") == 1
     finally:
