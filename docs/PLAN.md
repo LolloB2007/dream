@@ -289,6 +289,10 @@ Same protocol; spec fields `source_path`, `factor`, `seed`, `model_path`,
   transformer from `config.json` (`transformer_overrides`, `quantization`) and
   assembles `SeedVR2` itself. All 1714 transformer and 250 VAE weights must
   match by name and shape, or it stops.
+- The build is float16. The worker converts it to MFlux's bfloat16, except the
+  RoPE frequencies, as MFlux's loader does. In float16 the result is black.
+- The result is compared with its source on a 16x16 grid; if an area is far off,
+  the job fails.
 - `ScaleFactor` rounds the short side down to a multiple of 16. The worker passes
   the short side as an int, which is exact, and checks the size of the result.
 - Only pixels are written, so metadata of the source cannot reach the result.

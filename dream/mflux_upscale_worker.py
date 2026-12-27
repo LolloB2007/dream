@@ -11,7 +11,10 @@ Spec fields: ``source_path``, ``factor``, ``seed``, ``model_path``,
 MFlux's own loader does not read the ``mlx-int8`` builds of SeedVR2. This one
 builds the transformer from the build's ``config.json``, and it compares every
 weight name and shape with the model first: MLX's ``update()`` would leave a
-missing weight at its random starting value without an error.
+missing weight at its random starting value without an error. It also converts
+the float16 weights to MFlux's own precision (bfloat16), as MFlux does when it
+loads a model: in float16 the transformer overflows and the image comes out
+black.
 
 There is no SIGTERM handler, on purpose. SeedVR2 makes the image in one long
 step, so there is no point where a flag could be checked. The default action
@@ -27,6 +30,10 @@ import time
 from pathlib import Path
 
 MIN_MFLUX = (0, 25, 0)
+
+# See check_result. On a 16x16 grid an area rarely moves by more than 20.
+CHECK_GRID = (16, 16)
+MAX_AREA_DIFFERENCE = 80
 
 
 def emit(event: dict) -> None:
@@ -78,6 +85,22 @@ def target_size(width: int, height: int, factor: int) -> tuple[int, int]:
     return size
 
 
+def check_result(source: list, result: list) -> None:
+    """Fail unless the result looks like its source.
+
+    Both are the pixels of the images shrunk to the same small size. An upscale
+    changes detail, never what a whole area looks like, so one area that is far
+    off (black, for example) means that the calculation went wrong.
+    """
+    worst = max(
+        max(abs(a - b) for a, b in zip(before, after)) for before, after in zip(source, result)
+    )
+    if worst > MAX_AREA_DIFFERENCE:
+        raise RuntimeError(
+            f"the result does not look like the original (an area is off by {worst} of 255)"
+        )
+
+
 def load_model(folder: Path):
     """SeedVR2 with the build's weights. Nothing is computed yet (MLX is lazy)."""
     import mlx.core as mx
@@ -109,7 +132,10 @@ def load_model(folder: Path):
             {k: v.shape for k, v in weights.items()},
             {k: v.shape for k, v in tree_flatten(module.parameters())},
         )
-        module.update(tree_unflatten(list(weights.items())))
+        module.update(tree_unflatten([
+            (k, v.astype(ModelConfig.precision) if v.dtype == mx.float16 and not k.endswith(".rope.freqs") else v)
+            for k, v in weights.items()
+        ]))
         emit({"type": "log", "message": f"{name}: all {count} weights match"})
 
     is_7b = config.get("variant") == "seedvr2-7b"
@@ -162,6 +188,12 @@ def main() -> int:
         ).image
         if result.size != size:
             raise RuntimeError(f"the result is {result.size}, not {size}")
+        with Image.open(source) as image:
+            small = [
+                list(i.convert("RGB").resize(CHECK_GRID, Image.Resampling.BOX).getdata())
+                for i in (image, result)
+            ]
+        check_result(*small)
 
         # Only the pixels are written, so no metadata of the source (it may
         # hold a prompt) can end up in the result. The final name appears only

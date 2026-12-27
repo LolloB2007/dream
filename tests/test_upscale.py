@@ -350,6 +350,15 @@ def test_target_size_and_version(script):
         script.check_mflux_version("0.24.9")
 
 
+def test_a_result_must_look_like_its_source(script):
+    source = [(200, 180, 160)] * 256
+    script.check_result(source, [(190, 185, 150)] * 256)
+    with pytest.raises(RuntimeError, match="does not look like"):
+        script.check_result(source, [(0, 0, 0)] * 256)
+    with pytest.raises(RuntimeError, match="does not look like"):  # one black tile
+        script.check_result(source, [(0, 0, 0)] + source[1:])
+
+
 def test_a_wrong_folder_is_a_clear_error(tmp_path):
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps({
