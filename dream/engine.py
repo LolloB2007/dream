@@ -48,7 +48,7 @@ from collections import deque
 from pathlib import Path
 
 from dream.models import Job, JobState
-from dream.omlx import OmlxError, OmlxUnsupported
+from dream.omlx import OmlxError, OmlxUnreachable, OmlxUnsupported
 from dream.settings import Settings
 from dream.storage import JobStore
 from dream.worker import WorkerResult
@@ -464,8 +464,17 @@ class DreamEngine:
         # so they are merged into this run's recorded list and cannot be
         # overwritten and forgotten by the state.json write below.
         pending = self._pending_restore()
+        omlx_listening = True
         try:
             recorded = self.omlx.loaded_model_ids()
+        except OmlxUnreachable:
+            # Issue #1 item 11: nothing is listening at the oMLX address, so
+            # nothing is loaded and there is nothing to unload. The memory
+            # orchestration below is vacuous; skip it and make the images.
+            # (A server that answers with an error is different: a model may
+            # still be loaded, and that keeps failing the run.)
+            recorded = []
+            omlx_listening = False
         except OmlxError as exc:
             # Unknown is not the same as unloaded. Hand the pending models
             # back as the recorded list so the restore is retried at the end
@@ -484,6 +493,13 @@ class DreamEngine:
         self._write_prompts(first_job_id)
         # The first job of the run is now in the unload phase (m2).
         self._set_state_if_active(first_job_id, JobState.UNLOADING)
+
+        if not omlx_listening:
+            # Issue #1 item 11: nothing is loaded (oMLX is not listening), so
+            # there is nothing to wait for and nothing to unload. The run
+            # proceeds to the images; _end_run still retries the pending
+            # models and keeps state.json if oMLX is still down.
+            return recorded, ""
         if not self._wait_for_quiescence():
             return recorded, "no idle window: oMLX never went quiet in time"
         # Re-read the loaded set: the chat request in _write_prompts may have

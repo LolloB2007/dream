@@ -36,6 +36,16 @@ class OmlxUnsupported(OmlxError):
     """
 
 
+class OmlxUnreachable(OmlxError):
+    """The oMLX server could not be reached at all (the connection failed).
+
+    Issue #1 item 11: nothing is listening at the oMLX address, so nothing
+    can be loaded and nothing needs unloading. This is distinct from a server
+    that answers with an error (``OmlxError``), which may still have models
+    loaded. The engine treats the two differently around image generation.
+    """
+
+
 class OmlxClient:
     """Synchronous JSON client for one oMLX server."""
 
@@ -56,6 +66,15 @@ class OmlxClient:
     def _json(self, method: str, path: str, *, allow_missing: bool = False, **kwargs) -> object:
         try:
             resp = self._client.request(method, path, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            # Issue #1 item 11: the connection could not be established --
+            # nothing is listening at the oMLX address. Raised as
+            # OmlxUnreachable so the engine can tell "nothing loaded, nothing
+            # to unload" from "the server answered with an error" (a model may
+            # still be loaded). The message names the path only; never the key.
+            raise OmlxUnreachable(
+                f"oMLX request {method} {path} failed: {exc.__class__.__name__}"
+            ) from exc
         except httpx.HTTPError as exc:
             # The message names the path only; it never carries the key.
             raise OmlxError(f"oMLX request {method} {path} failed: {exc.__class__.__name__}") from exc

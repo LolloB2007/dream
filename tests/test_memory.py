@@ -33,7 +33,7 @@ import pytest
 
 from dream.engine import DreamEngine, DreamError
 from dream.models import JobState
-from dream.omlx import OmlxClient, OmlxError
+from dream.omlx import OmlxClient, OmlxError, OmlxUnreachable
 from dream.prompt_writer import PromptWriter
 from dream.settings import Settings
 from conftest import build_settings
@@ -847,3 +847,74 @@ def test_delete_generating_job_is_refused(factory, fake, tmp_path):
     assert wait_for_run_done(engine)
     engine.delete(job.id)
     assert engine.get(job.id) is None
+
+
+class _NotListeningOmlx:
+    """oMLX that is not listening: every request fails to connect.
+
+    Issue #1 item 11: nothing is listening at the oMLX address, so nothing
+    is loaded and there is nothing to unload. Mirrors what the real
+    OmlxClient raises for a connection that could not be established.
+    """
+
+    def loaded_model_ids(self):
+        raise OmlxUnreachable("oMLX request GET /v1/models/status failed: ConnectError")
+
+    def active_requests(self):
+        raise OmlxUnreachable("oMLX request GET /api/status failed: ConnectError")
+
+    def is_loaded(self, model_id):
+        raise OmlxUnreachable("oMLX request GET /v1/models/status failed: ConnectError")
+
+    def unload(self, model_id):
+        raise OmlxUnreachable("oMLX request POST unload failed: ConnectError")
+
+    def load(self, model_id):
+        raise OmlxUnreachable("oMLX request POST load failed: ConnectError")
+
+
+class _AnsweringErrorOmlx:
+    """oMLX that answers with an error: a model may still be loaded.
+
+    Issue #1 item 11: the server is up but the status call fails, so Dream
+    cannot rule out a loaded model and must keep failing the run.
+    """
+
+    def loaded_model_ids(self):
+        raise OmlxError("oMLX GET /v1/models/status failed with HTTP 500")
+
+
+def test_finished_prompt_proceeds_when_omlx_not_listening(worker, tmp_path):
+    # Issue #1 item 11: a job that already carries a finished prompt does not
+    # need oMLX. When nothing is listening at the oMLX address there is
+    # nothing to unload, so the image is made anyway.
+    settings = make_mem_settings(tmp_path, grace=0.05, max_wait=0.5)
+    engine = DreamEngine(settings, omlx=_NotListeningOmlx(), worker=worker)
+    try:
+        job = engine.submit(prompt="a finished prompt, no oMLX needed")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+        assert wait_for_run_done(engine)
+        got = engine.get(job.id)
+        assert got is not None and got.path  # an image was made
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_omlx_error_answer_still_fails_the_run(worker, tmp_path):
+    # Issue #1 item 11: the contrast case. If oMLX answers with an error (it
+    # is up, and a model may still be loaded), the run keeps failing the job
+    # -- even when the prompt is already finished.
+    settings = make_mem_settings(tmp_path, grace=0.05, max_wait=0.5)
+    engine = DreamEngine(settings, omlx=_AnsweringErrorOmlx(), worker=worker)
+    try:
+        job = engine.submit(prompt="a finished prompt")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.FAILED) == JobState.FAILED
+        got = engine.get(job.id)
+        assert got is not None and "could not read loaded models" in (got.error or "")
+        assert worker.calls == []  # the image was never started
+    finally:
+        engine.stop()
+        engine.store.close()

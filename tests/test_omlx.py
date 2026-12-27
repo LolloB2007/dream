@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from dream.omlx import OmlxClient, OmlxUnsupported
+from dream.omlx import OmlxClient, OmlxUnreachable, OmlxUnsupported
 from fake_omlx import FakeOmlx
 
 
@@ -97,5 +97,18 @@ def test_client_sends_bearer_credential(fake):
         fake.set_loaded(["qwen"])
         assert c.loaded_model_ids() == ["qwen"]
         assert fake.auth_schemes == ["Bearer"]
+    finally:
+        c.close()
+
+
+def test_connection_failure_is_unreachable():
+    # Issue #1 item 11: a server that is not listening raises OmlxUnreachable
+    # (a subclass of OmlxError), so the engine can tell "nothing loaded,
+    # nothing to unload" from "answered with an error". Port 1 refuses
+    # connections; nothing real is contacted.
+    c = OmlxClient("http://127.0.0.1:1")
+    try:
+        with pytest.raises(OmlxUnreachable):
+            c.loaded_model_ids()
     finally:
         c.close()
