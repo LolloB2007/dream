@@ -66,6 +66,53 @@ def _process_alive(pid: int) -> bool:
     return True
 
 
+# How long cmd_start waits for the service to answer its health endpoint.
+# Issue #1 item 12: a service that needs more than the old 15s (a slow or
+# cold start) was reported failed yet left running without a pid file. This
+# is generous; a service that still has not come up is terminated so it is
+# never orphaned.
+START_WAIT_SECONDS = 60.0
+
+
+def _pid_is_dream(pid: int) -> bool:
+    """True if the process with this pid looks like a Dream process.
+
+    Issue #1 item 12: after a reboot the pid recorded in dream.pid may have
+    been reused by an unrelated program. ``start`` and ``stop`` verify the pid
+    belongs to Dream before trusting it (reporting "already running" or
+    sending SIGTERM), so a stale pid file can never signal a stranger.
+    """
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False  # no such process
+    return "dream" in result.stdout.lower()
+
+
+def _serve_command(args) -> list[str]:
+    """The command cmd_start uses to launch the service in the background.
+
+    Issue #1 item 12: --env-file and --config are top-level dream arguments,
+    so they are forwarded to the spawned 'serve' process (before the
+    subcommand, where argparse expects them); otherwise the service would
+    ignore them and start with the default .env / config.toml.
+    """
+    cmd = [sys.executable, "-m", "dream"]
+    if args.env_file:
+        cmd += ["--env-file", args.env_file]
+    if args.config:
+        cmd += ["--config", args.config]
+    cmd += ["serve"]
+    return cmd
+
+
 class ApiClient:
     """A thin HTTP client of the Dream API."""
 
@@ -151,11 +198,11 @@ def cmd_start(args) -> int:
             pid = int(pid_file.read_text().strip())
         except ValueError:
             pid = 0
-        if pid and _process_alive(pid):
+        if pid and _process_alive(pid) and _pid_is_dream(pid):
             print(f"dream is already running (pid {pid})")
             return 0
     proc = subprocess.Popen(
-        [sys.executable, "-m", "dream", "serve"],
+        _serve_command(args),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
@@ -167,7 +214,7 @@ def cmd_start(args) -> int:
     url, bearer = _api_config(args.env_file)
     health_url = url.rstrip("/") + "/health"
     auth = {"Authorization": "Bearer " + bearer}
-    deadline = time.time() + 15.0
+    deadline = time.time() + START_WAIT_SECONDS
     up = False
     while time.time() < deadline and proc.poll() is None:
         try:
@@ -178,6 +225,15 @@ def cmd_start(args) -> int:
             pass
         time.sleep(0.2)
     if not up:
+        # Issue #1 item 12: do not leave an orphan. If the service is still
+        # running but never came up, stop it so 'dream stop' is not left with
+        # nothing to stop and no pid file behind.
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
         print(
             "dream failed to start — the service did not come up; run "
             "'uv run dream serve' in the foreground to see why",
@@ -206,7 +262,7 @@ def cmd_stop(args) -> int:
         pid = int(pid_file.read_text().strip())
     except ValueError:
         pid = 0
-    if pid and _process_alive(pid):
+    if pid and _process_alive(pid) and _pid_is_dream(pid):
         os.kill(pid, signal.SIGTERM)
         # Wait for the process to actually exit before reporting success and
         # removing the pid file, so the service is never orphaned. This waits
@@ -225,7 +281,7 @@ def cmd_stop(args) -> int:
         print(f"stopped dream (pid {pid})")
         pid_file.unlink(missing_ok=True)
     else:
-        print(f"process is not running")
+        print("dream is not running")
         pid_file.unlink(missing_ok=True)
     return 0
 

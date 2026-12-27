@@ -429,7 +429,7 @@ Tick an entry only after its commit lands **and** the full suite is green.
 - [x] Item 9: deleting a generating job is refused (or cancels first)
 - [x] Item 10: the API validates input and protects the docs routes
 - [x] Item 11: a finished prompt does not need oMLX
-- [ ] Item 12: `dream start`/`stop` are robust
+- [x] Item 12: `dream start`/`stop` are robust
 - [ ] Item 13: `timeout_seconds` and `max_words` are honoured
 - [ ] Item 14: the `mcp` dependency floor is raised
 

@@ -9,6 +9,8 @@ and a real MFlux environment, so it is covered by the real run, not here.
 from __future__ import annotations
 
 import socket
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -208,6 +210,9 @@ def test_cmd_stop_waits_for_process_to_exit(tmp_path, monkeypatch, capsys):
         return polls["n"] <= 3
 
     monkeypatch.setattr(cli, "_process_alive", fake_alive)
+    # Issue #1 item 12 added a _pid_is_dream check to cmd_stop; the fake pid
+    # is not a real Dream process, so treat it as one to exercise the wait.
+    monkeypatch.setattr(cli, "_pid_is_dream", lambda pid: True)
     # Do not actually signal the fake pid.
     monkeypatch.setattr(cli.os, "kill", lambda pid, sig: None)
 
@@ -219,3 +224,117 @@ def test_cmd_stop_waits_for_process_to_exit(tmp_path, monkeypatch, capsys):
     # The pid file is removed only once the process is gone.
     assert not pid_file.exists()
     assert "stopped" in capsys.readouterr().out
+
+
+# -- issue #1 item 12: start/stop robustness ------------------------------
+
+
+def test_serve_command_forwards_env_and_config():
+    # Issue #1 item 12: --env-file and --config are top-level dream args, so
+    # they must be forwarded to the spawned 'serve' process (before the
+    # subcommand, where argparse expects them); otherwise the service ignores
+    # them and starts with the default .env / config.toml.
+    import dream.cli as cli
+
+    args = build_parser().parse_args(
+        ["--env-file", "/x/.env", "--config", "/x/config.toml", "start"]
+    )
+    assert cli._serve_command(args) == [
+        sys.executable,
+        "-m",
+        "dream",
+        "--env-file",
+        "/x/.env",
+        "--config",
+        "/x/config.toml",
+        "serve",
+    ]
+
+
+def test_serve_command_without_optional_flags():
+    import dream.cli as cli
+
+    args = build_parser().parse_args(["start"])
+    assert cli._serve_command(args) == [sys.executable, "-m", "dream", "serve"]
+
+
+def test_pid_is_dream_rejects_a_non_dream_process():
+    # Issue #1 item 12: a stale pid (reused after a reboot) may belong to an
+    # unrelated program. _pid_is_dream must not trust it.
+    import dream.cli as cli
+
+    proc = subprocess.Popen(["sleep", "5"])
+    try:
+        assert cli._pid_is_dream(proc.pid) is False
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
+def test_cmd_stop_does_not_signal_a_non_dream_pid(tmp_path, monkeypatch, capsys):
+    # Issue #1 item 12: cmd_stop must not SIGTERM a pid that is not a Dream
+    # process; it cleans the stale pid file instead.
+    import dream.cli as cli
+
+    state = tmp_path / "state"
+    state.mkdir()
+    pid_file = state / "dream.pid"
+    pid_file.write_text("12345")
+    monkeypatch.setenv("DREAM_STATE_DIR", str(state))
+    monkeypatch.setattr(cli, "_process_alive", lambda pid: True)
+    monkeypatch.setattr(cli, "_pid_is_dream", lambda pid: False)
+    signalled = []
+    monkeypatch.setattr(cli.os, "kill", lambda pid, sig: signalled.append((pid, sig)))
+
+    rc = cli.cmd_stop(cli.build_parser().parse_args(["stop"]))
+    assert rc == 0
+    assert signalled == []  # the unrelated pid was never signalled
+    assert not pid_file.exists()  # the stale pid file is cleaned up
+
+
+def test_cmd_start_terminates_a_service_that_never_comes_up(
+    tmp_path, monkeypatch, capsys
+):
+    # Issue #1 item 12: a service that never comes up must not be left running
+    # without a pid file. cmd_start terminates it and reports failure.
+    import httpx
+
+    import dream.cli as cli
+
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setenv("DREAM_STATE_DIR", str(state))
+    monkeypatch.setenv("DREAM_API_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("DREAM_API_TOKEN", "x")
+    monkeypatch.setattr(cli, "START_WAIT_SECONDS", 0.3)
+
+    class FakeProc:
+        pid = 424242
+
+        def __init__(self):
+            self.terminated = False
+
+        def poll(self):
+            return None  # still running
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminated = True
+
+    fake = FakeProc()
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **k: fake)
+
+    def never_up(*a, **k):
+        raise httpx.HTTPError("service is not listening")
+
+    monkeypatch.setattr(cli.httpx, "get", never_up)
+
+    rc = cli.cmd_start(cli.build_parser().parse_args(["start"]))
+    assert rc == 1
+    assert fake.terminated  # terminated, not orphaned
+    assert not (state / "dream.pid").exists()  # no pid file for a failed start
