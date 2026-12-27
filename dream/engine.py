@@ -589,8 +589,8 @@ class DreamEngine:
 
         The run already unloaded the LLM. Reload it (targeted load), write or
         edit the prompt, then unload it again (quiescence + confirm) so memory
-        is still freed for the image. Returns True on success; the job is
-        failed (and False returned) on any error.
+        is still freed for the image. Returns True on success; False if the
+        job was failed or a stop put it back to QUEUED.
         """
         if self.prompt_writer is None or self.omlx is None:
             self._fail_job(job.id, "prompt writing is not available (no prompt writer)")
@@ -630,9 +630,14 @@ class DreamEngine:
         # A model was reloaded: it must be cleaned up (wait for a quiet window,
         # unload, confirm) before any image, on EVERY path once reloaded is
         # True. On a quiescence timeout, fail the job rather than unload — a
-        # request may still be active and would be cut off.
+        # request may still be active and would be cut off. On a stop, the job
+        # is not failed (issue #4 item 1): it goes back to QUEUED with its
+        # written prompt so the next start re-queues it.
         self._set_state_if_active(job.id, JobState.UNLOADING)
         if not self._wait_for_quiescence():
+            if self._stop_event.is_set():
+                self._set_state_if_active(job.id, JobState.QUEUED)
+                return False
             self._fail_job(
                 job.id, write_error or "no idle window: oMLX never went quiet in time"
             )
@@ -731,7 +736,9 @@ class DreamEngine:
         actually loaded (not what Dream loaded) and free it: wait for a quiet
         window, unload, confirm. On a quiescence timeout, fail the job rather
         than unload -- a request may still be active and would be cut off.
-        Returns True if the image may start, False if the job was failed.
+        On a stop, the job goes back to QUEUED instead (issue #4 item 1).
+        Returns True if the image may start, False if the job was failed or
+        the engine is stopping.
         """
         if not (self.settings.memory.enabled and self.omlx is not None):
             return True
@@ -746,6 +753,11 @@ class DreamEngine:
         if not loaded:
             return True
         if not self._wait_for_quiescence():
+            if self._stop_event.is_set():
+                # Issue #4 item 1: a stop is not a failure. The job goes back
+                # to QUEUED with its prompt so the next start re-queues it.
+                self._set_state_if_active(job.id, JobState.QUEUED)
+                return False
             self._fail_job(job.id, "no idle window: oMLX never went quiet in time")
             return False
         for model_id in loaded:

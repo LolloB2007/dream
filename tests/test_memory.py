@@ -985,6 +985,99 @@ def test_stop_during_prompt_writing_keeps_queue(fake, client, worker, tmp_path):
         engine.store.close()
 
 
+# -- issue #4 item 1 (leftover): a stop during the cleanup waits keeps the
+#    job queued, it does not fail it -----------------------------------------
+
+
+def test_stop_during_midrun_cleanup_keeps_job_queued(fake, client, worker, tmp_path):
+    # Issue #4 item 1 (leftover): a stop that lands while the mid-run prompt
+    # write waits for a quiet window (after the model was reloaded) must not
+    # fail the job. The job goes back to QUEUED with its written prompt, so
+    # the next start re-queues it and runs the image without a second chat.
+    fake.set_loaded(["qwen"])
+    engine = _make_engine_with_writer(
+        tmp_path, client, worker, omlx_model="qwen", grace=0.05, max_wait=5.0
+    )
+    try:
+        # A holds the run open while generating (the LLM is unloaded).
+        job_a = engine.submit(prompt="a prompt that holds the run open", simulate="hang")
+        engine.start()
+        assert wait_for_state(engine, job_a.id, JobState.GENERATING) == JobState.GENERATING
+        # B arrives mid-run: its prompt is written by a reload of qwen.
+        job_b = engine.submit(description="a fox crossing a snowy forest")
+        # oMLX never goes quiet, so B's post-write cleanup waits.
+        fake.active_requests = 1
+        # Finish A so B is processed.
+        assert engine.cancel(job_a.id) is True
+        # B reaches the cleanup quiet wait (UNLOADING after the write).
+        assert wait_for_state(engine, job_b.id, JobState.UNLOADING) == JobState.UNLOADING
+        # Stop while the quiet wait is still waiting.
+        engine.stop()
+        # B stayed queued with its written prompt instead of being failed.
+        got_b = engine.get(job_b.id)
+        assert got_b is not None
+        assert got_b.state == JobState.QUEUED
+        assert got_b.prompt  # the mid-run write is kept
+        # No image was made for B.
+        assert all(f"{job_b.id}.png" not in c["output_path"] for c in worker.calls)
+        # The next start re-queues B and runs it with the kept prompt: no
+        # second chat request is made for it.
+        fake.active_requests = 0
+        chats_before = len(fake.chat_requests)
+        engine2 = _make_engine_with_writer(
+            tmp_path, client, worker, omlx_model="qwen", grace=0.05, max_wait=5.0
+        )
+        try:
+            engine2.start()
+            assert wait_for_state(engine2, job_b.id, JobState.DONE) == JobState.DONE
+            assert len(fake.chat_requests) == chats_before
+        finally:
+            engine2.stop()
+            engine2.store.close()
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_stop_during_preimage_quiet_wait_keeps_job_queued(fake, client, worker, tmp_path):
+    # Issue #4 item 1 (leftover): a stop that lands while the pre-image check
+    # waits for a quiet window must not fail the job either. The job goes back
+    # to QUEUED with its prompt. The loaded model here is oMLX's default,
+    # loaded by B's mid-run chat (omlx_model is empty, so the mid-run path
+    # does not clean it up -- the issue #4 item 3 scenario).
+    fake.set_loaded([])
+    fake.default_chat_model = "default-model"
+    engine = _make_engine_with_writer(
+        tmp_path, client, worker, omlx_model="", grace=0.05, max_wait=5.0
+    )
+    try:
+        # A holds the run open while generating.
+        job_a = engine.submit(prompt="a prompt that holds the run open", simulate="hang")
+        engine.start()
+        assert wait_for_state(engine, job_a.id, JobState.GENERATING) == JobState.GENERATING
+        # B arrives mid-run: its prompt is written by chat, which makes oMLX
+        # load its default model.
+        job_b = engine.submit(description="a fox crossing a snowy forest")
+        # oMLX never goes quiet, so B's pre-image check waits.
+        fake.active_requests = 1
+        # Finish A so B is processed.
+        assert engine.cancel(job_a.id) is True
+        # B's chat is done; the pre-image check now waits for a quiet window.
+        assert wait_for(lambda: len(fake.chat_requests) >= 1)
+        # Stop while the pre-image quiet wait is still waiting.
+        engine.stop()
+        # B stayed queued with its written prompt instead of being failed.
+        got_b = engine.get(job_b.id)
+        assert got_b is not None
+        assert got_b.state == JobState.QUEUED
+        assert got_b.prompt  # the mid-run write is kept
+        # No image was made for B.
+        assert all(f"{job_b.id}.png" not in c["output_path"] for c in worker.calls)
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
 # -- issue #4 item 3: a mid-run default model is freed before the image ----
 
 
