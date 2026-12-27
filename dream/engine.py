@@ -459,19 +459,30 @@ class DreamEngine:
             if job is None or job.state.is_terminal or job.prompt:
                 continue
             # m2: mark the job as writing its prompt while the LLM works.
+            # Conditional write (issue #1 item 4): a cancel that lands during
+            # the blocking write below must not be overwritten back.
             job.state = JobState.WRITING_PROMPT
             job.updated_at = time.time()
-            self.store.update(job)
+            if not self.store.update_if_active(job):
+                # The job became terminal (e.g. cancelled) before we wrote.
+                continue
             try:
                 if job.edit_base_prompt:
-                    job.prompt = self.prompt_writer.edit(
+                    prompt = self.prompt_writer.edit(
                         job.edit_base_prompt, job.edit_instruction
                     )
                 else:
-                    job.prompt = self.prompt_writer.write(job.description)
-                job.state = JobState.QUEUED
-                job.updated_at = time.time()
-                self.store.update(job)
+                    prompt = self.prompt_writer.write(job.description)
+                # Re-read (issue #1 item 4): a cancel during the blocking write
+                # may have made the job terminal. If so, do not write the prompt
+                # back — the cancel sticks.
+                fresh = self.store.get(job_id)
+                if fresh is None or fresh.state.is_terminal:
+                    continue
+                fresh.prompt = prompt
+                fresh.state = JobState.QUEUED
+                fresh.updated_at = time.time()
+                self.store.update_if_active(fresh)
             except Exception as exc:  # noqa: BLE001 - fail the job, keep the run
                 self._fail_job(job_id, f"prompt writing failed: {exc}")
 
@@ -772,7 +783,11 @@ class DreamEngine:
             job = fresh
         job.state = JobState.GENERATING
         job.updated_at = time.time()
-        self.store.update(job)
+        # Conditional write (issue #1 item 4): a cancel that landed while the
+        # prompt was being written (or between the read and here) must not be
+        # overwritten. If the job became terminal, do not run it.
+        if not self.store.update_if_active(job):
+            return
         spec = self._build_spec(job)
         with self._lock:
             self._current_job_id = job.id
@@ -799,6 +814,17 @@ class DreamEngine:
             result = WorkerResult(error="no image worker configured")
         else:
             self.worker.reset_cancel()
+
+            # Re-check the cancel flag (issue #1 item 4): a cancel that landed
+            # after the worker was made current but before/during reset_cancel()
+            # would otherwise be wiped by reset_cancel() (which only clears the
+            # worker's event). The flag survives reset_cancel(), so this guard
+            # makes it impossible for a cancelled job to reach worker.run.
+            with self._lock:
+                if job.id in self._cancel_flags:
+                    self._current_job_id = ""
+                    self._current_worker = None
+                    return
             result = self.worker.run(
                 spec,
                 on_start=self._on_worker_start,

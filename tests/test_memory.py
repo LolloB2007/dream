@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -186,6 +187,8 @@ def test_cancel_during_image_restores_once(factory, fake, tmp_path):
     assert fake.loaded_snapshot() == ["qwen"]
     assert fake.unload_count("qwen") == 1
     assert fake.load_count("qwen") == 1
+    # A cancelled job produces no image file (issue #1 item 4).
+    assert not (engine.drafts_dir / f"{job.id}.png").exists()
 
 
 def test_timeout_restores_and_leaves_models_loaded(factory, fake, tmp_path):
@@ -603,3 +606,106 @@ def test_stop_then_restart_runs_queued_jobs_in_order(factory, fake, worker, tmp_
     # B ran before C: the original order is preserved.
     prompts = [c["prompt"] for c in worker.calls]
     assert prompts.index("the second queued prompt") < prompts.index("the third queued prompt")
+
+
+# -- issue #1 item 4: cancel always sticks ---------------------------------
+
+
+class _BlockingWriter:
+    """A prompt writer whose write()/edit() block on an event (race control).
+
+    Stands in for the real PromptWriter so a cancel can land while the LLM is
+    mid-write, with no real oMLX involved.
+    """
+
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.written: list = []
+
+    def write(self, description: str) -> str:
+        self.written.append(description)
+        self.entered.set()
+        self.release.wait(timeout=10)
+        return "a written prompt"
+
+    def edit(self, base_prompt: str, instruction: str) -> str:
+        self.written.append((base_prompt, instruction))
+        self.entered.set()
+        self.release.wait(timeout=10)
+        return "an edited prompt"
+
+
+class _BlockingResetWorker(FakeWorker):
+    """A FakeWorker whose reset_cancel() blocks on an event (race control).
+
+    Lets a cancel land after the worker is made current but before/during
+    reset_cancel(), which is the make-current / reset_cancel race.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.reset_entered = threading.Event()
+        self.reset_release = threading.Event()
+
+    def reset_cancel(self) -> None:
+        self.reset_entered.set()
+        self.reset_release.wait(timeout=10)
+        super().reset_cancel()
+
+
+def test_cancel_during_prompt_write_sticks(fake, client, worker, tmp_path):
+    # A cancel that lands while the prompt is being written must stick. Before
+    # the fix the unconditional update after the blocking write overwrote the
+    # cancel back to queued, and the job got stuck in unloading.
+    writer = _BlockingWriter()
+    settings = make_mem_settings(tmp_path)
+    engine = DreamEngine(settings, omlx=client, worker=worker, prompt_writer=writer)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        # Wait until write() is entered (the job is in writing_prompt).
+        assert writer.entered.wait(timeout=5)
+        # Cancel while the write is blocking.
+        assert engine.cancel(job.id) is True
+        # Release the write.
+        writer.release.set()
+        # Wait for the run to complete, then check the final state. Checking
+        # before the run completes would race the post-write update.
+        assert wait_for_run_done(engine)
+        # The job ends cancelled: never stuck in unloading, never done.
+        assert engine.get(job.id).state == JobState.CANCELLED
+        # No image was made for it.
+        assert worker.calls == []
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_cancel_during_reset_cancel_race_sticks(fake, client, tmp_path):
+    # The make-current / reset_cancel race: a cancel that lands after the
+    # worker is made current but before/during reset_cancel() must not be wiped
+    # by reset_cancel() (which only clears the worker's event). The job ends
+    # cancelled and run() is never called.
+    worker = _BlockingResetWorker(hang_timeout=10.0)
+    settings = make_mem_settings(tmp_path)
+    engine = DreamEngine(settings, omlx=client, worker=worker)
+    try:
+        fake.set_loaded([])
+        job = engine.submit(prompt="a prompt", simulate="success")
+        engine.start()
+        # Wait until reset_cancel() is entered.
+        assert worker.reset_entered.wait(timeout=5)
+        # Cancel while reset_cancel() is blocking.
+        assert engine.cancel(job.id) is True
+        # Release reset_cancel().
+        worker.reset_release.set()
+        # Wait for the run to complete, then check the final state. Checking
+        # before the run completes would race worker.run().
+        assert wait_for_run_done(engine)
+        # The job ends cancelled and run() was never called.
+        assert engine.get(job.id).state == JobState.CANCELLED
+        assert worker.calls == []
+    finally:
+        engine.stop()
+        engine.store.close()
