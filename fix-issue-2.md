@@ -18,12 +18,12 @@ clean on `issue-1-part1`.
 Tick an entry only after its commit lands **and** the full suite is green.
 
 - [x] Step 1: `DREAM_PROMPT_MODEL` setting
-- [ ] Step 2: new order in the engine
-- [ ] Step 3: busy answers from oMLX (409 retry, confirm unload)
-- [ ] Step 4: reading the answer (`reasoning_content`, `content`, length)
-- [ ] Step 5: instructions for the model (+ quoted-lettering check)
-- [ ] Step 6: content rule — **gated on a design proposal** (see below)
-- [ ] Step 7: fakes and docs
+- [x] Step 2: new order in the engine
+- [x] Step 3: busy answers from oMLX (409 retry, confirm unload)
+- [x] Step 4: reading the answer (`reasoning_content`, `content`, length)
+- [x] Step 5: instructions for the model (+ quoted-lettering check)
+- [x] Step 6: content rule — designed and built; see "Content rule" in the README
+- [x] Step 7: fakes and docs
 
 ---
 

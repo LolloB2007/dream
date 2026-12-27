@@ -27,9 +27,45 @@ For every run (a consecutive batch of queued jobs):
 5. When the queue is empty, load again exactly the recorded models, and
    nothing else.
 
+### A separate prompt model
+
+A large chat model is slow to share the memory with. Set `DREAM_PROMPT_MODEL`
+to a small model and it writes the prompts instead. Dream then never loads two
+models at once:
+
+1. Record the loaded models, wait for quiescence, unload them and confirm.
+2. Load the prompt model, write every prompt that is waiting, unload it and
+   confirm.
+3. Make the images.
+4. Load the recorded models again.
+
+Step 2 is skipped when every job already has a finished prompt. A description
+that arrives while images are being made also uses the prompt model, never the
+chat model. After a failure, a cancel, a stop or a crash the prompt model is
+unloaded before the recorded models come back.
+
 The recorded list is written to disk *before* unloading, so a Dream that is
 killed mid-image restores the models on its next start and kills the
 orphaned worker.
+
+## Content rule
+
+Dream refuses sexual content that involves a minor, or a real, identifiable
+person. **There is no setting to turn this off.**
+
+- It reads the description, the change instruction, the finished prompt and the
+  prompt the model wrote, together, before anything is generated.
+- A word check comes first and needs no model. Text with nothing sexual in it
+  passes. Sexual content with any sign of a minor is refused at once. "Girl"
+  and "boy" count as minors there, so call adults adults.
+- Everything else that is sexual or suggestive is judged by the prompt model
+  (`DREAM_PROMPT_MODEL`, or the chat model). This also applies to finished
+  prompts, so those need oMLX.
+- If there is no clear answer, the job fails and no image is made.
+
+The word lists are mostly English and the judgement is only as good as the
+model that makes it. The rule reduces the risk; it does not remove your
+responsibility for what you make.
 
 ## Requirements
 
@@ -73,8 +109,9 @@ uv run dream save <job_id>         # move a finished draft to the output folder
 uv run dream cancel <job_id>
 ```
 
-A `--description` is turned into a prompt by the chat LLM (oMLX); a
-`--prompt` is used as-is.
+A `--description` is turned into a prompt by the local LLM (oMLX); a
+`--prompt` is used as-is. Text in double quotation marks is lettering: it must
+appear in the prompt unchanged, or the job fails.
 
 ## HTTP API
 
@@ -149,7 +186,7 @@ in its environment.
 uv run pytest
 ```
 
-The suite (110 tests) never touches a real oMLX server or starts a real image
+The suite never touches a real oMLX server or starts a real image
 generation: it runs against a fake oMLX HTTP server and a fake image worker.
 
 ## Acceptance run
@@ -164,9 +201,8 @@ the job on interrupt so the models are restored.
 - **Change (edit) is experimental**: nobody has verified that the same seed
   keeps the picture similar with this model.
 - A description/change job submitted mid-run (after the LLM was already
-  unloaded) requires Dream to reload the LLM to write the prompt, then unload
-  it again before generating — an edge case, not covered by the required
-  tests.
+  unloaded) requires Dream to load the LLM to write the prompt, then unload
+  it again before generating.
 - oMLX exposes one server-wide `active_requests` aggregate, so Dream waits
   conservatively even if the active request belongs to a model it is not
   unloading.

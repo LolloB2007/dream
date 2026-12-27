@@ -70,6 +70,8 @@ class Job:
     step: int = 0
     total_steps: int = 0
     eta_seconds: float = 0.0
+    # True once the content rule has passed for the texts of this job.
+    content_checked: bool = False
     # Test-only hint describing how the fake worker should behave. Empty in
     # production. Never sent to the real worker.
     simulate: str = ""

@@ -271,6 +271,24 @@ def test_pid_is_dream_rejects_a_non_dream_process():
         proc.wait()
 
 
+@pytest.mark.parametrize("command, ours", [
+    ("/x/.venv/bin/python3 -m dream serve", True),
+    ("/x/python -m dream --env-file /a b/.env --config /c.toml serve", True),
+    ("/x/.venv/bin/python /x/.venv/bin/dream serve", True),
+    ("/bin/sh -c cat /notes/dream-diary.txt", False),
+    ("vim /home/me/dream/serve", False),
+    ("/x/python -m dream.mcp_server", False),
+    ("/x/python -m http.server --directory /dream", False),
+])
+def test_pid_is_dream_matches_only_the_service(monkeypatch, command, ours):
+    # Issue #4 follow-up: "dream" somewhere in a command is not enough.
+    import dream.cli as cli
+
+    reply = subprocess.CompletedProcess([], 0, stdout=command + "\n", stderr="")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: reply)
+    assert cli._pid_is_dream(1) is ours
+
+
 def test_cmd_stop_does_not_signal_a_non_dream_pid(tmp_path, monkeypatch, capsys):
     # Issue #1 item 12: cmd_stop must not SIGTERM a pid that is not a Dream
     # process; it cleans the stale pid file instead.

@@ -39,10 +39,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     step            INTEGER NOT NULL DEFAULT 0,
     total_steps     INTEGER NOT NULL DEFAULT 0,
     eta_seconds     REAL NOT NULL DEFAULT 0.0,
-    simulate        TEXT NOT NULL DEFAULT ''
+    simulate        TEXT NOT NULL DEFAULT '',
+    content_checked INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC);
 """
+
+# Columns added after the first release. CREATE TABLE IF NOT EXISTS leaves an
+# existing table as it is, so these are added to older databases at start.
+_ADDED_COLUMNS = {
+    "content_checked": "INTEGER NOT NULL DEFAULT 0",
+}
 
 # Column order used for INSERT/UPDATE and for row -> Job mapping.
 _COLUMNS = (
@@ -67,6 +74,7 @@ _COLUMNS = (
     "total_steps",
     "eta_seconds",
     "simulate",
+    "content_checked",
 )
 
 
@@ -93,6 +101,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         total_steps=row["total_steps"],
         eta_seconds=row["eta_seconds"],
         simulate=row["simulate"],
+        content_checked=bool(row["content_checked"]),
     )
 
 
@@ -108,6 +117,10 @@ class JobStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            existing = {r["name"] for r in self._conn.execute("PRAGMA table_info(jobs)")}
+            for name, kind in _ADDED_COLUMNS.items():
+                if name not in existing:
+                    self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
             self._conn.commit()
 
     def close(self) -> None:
@@ -245,7 +258,7 @@ class JobStore:
             value = getattr(job, col)
             if col == "state":
                 value = value.value if isinstance(value, JobState) else value
-            elif col == "saved":
+            elif col in ("saved", "content_checked"):
                 value = 1 if value else 0
             out.append(value)
         return tuple(out)

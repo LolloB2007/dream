@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -74,8 +75,12 @@ def _process_alive(pid: int) -> bool:
 START_WAIT_SECONDS = 60.0
 
 
+# ``python -m dream ... serve`` or an installed ``dream ... serve``.
+_SERVE_COMMAND = re.compile(r"(?:-m dream|(?:^|[/\s])dream)(?:\s+--(?:env-file|config)[= ].+?)*\s+serve\s*$")
+
+
 def _pid_is_dream(pid: int) -> bool:
-    """True if the process with this pid looks like a Dream process.
+    """True if the process with this pid is a running Dream service.
 
     Issue #1 item 12: after a reboot the pid recorded in dream.pid may have
     been reused by an unrelated program. ``start`` and ``stop`` verify the pid
@@ -93,7 +98,7 @@ def _pid_is_dream(pid: int) -> bool:
         return False
     if result.returncode != 0:
         return False  # no such process
-    return "dream" in result.stdout.lower()
+    return _SERVE_COMMAND.search(result.stdout.strip()) is not None
 
 
 def _serve_command(args) -> list[str]:

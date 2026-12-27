@@ -47,6 +47,8 @@ import uuid
 from collections import deque
 from pathlib import Path
 
+from dream import content_rule
+from dream.content_rule import ContentRefused, ContentUnchecked, Verdict
 from dream.models import Job, JobState
 from dream.omlx import OmlxError, OmlxUnreachable, OmlxUnsupported
 from dream.settings import Settings
@@ -77,6 +79,9 @@ WORKER_GONE_TIMEOUT = 10.0
 # force-killing it. A final-mode step runs ~20s on the target hardware and the
 # worker only notices a cancel between steps, so this must exceed one step.
 WORKER_STOP_TIMEOUT = 30.0
+
+# How long a stopping Dream waits for a quiet moment to unload the prompt model.
+RELEASE_TIMEOUT = 10.0
 
 
 class DreamError(Exception):
@@ -147,6 +152,9 @@ class DreamEngine:
         # Recorded models for the run in flight, so the worker-start callback
         # can rewrite state.json with the live worker pid (C1).
         self._run_recorded: list[str] = []
+        # The separate prompt model this run may have loaded ("" for none). It is
+        # in state.json too, so a crash cannot leave it in memory.
+        self._run_prompt_model = ""
         # Timeouts as instance attributes so tests can shorten them.
         self.unload_confirm_timeout = UNLOAD_CONFIRM_TIMEOUT
         self.worker_gone_timeout = WORKER_GONE_TIMEOUT
@@ -471,7 +479,7 @@ class DreamEngine:
         # reach oMLX) may still owe a restore. Read the pending models FIRST,
         # so they are merged into this run's recorded list and cannot be
         # overwritten and forgotten by the state.json write below.
-        pending = self._pending_restore()
+        pending, leftover = self._pending_restore()
         omlx_listening = True
         try:
             recorded = self.omlx.loaded_model_ids()
@@ -488,6 +496,10 @@ class DreamEngine:
             # back as the recorded list so the restore is retried at the end
             # of the run instead of being lost.
             return pending, f"could not read loaded models: {exc}"
+        if leftover and leftover not in pending and leftover in recorded:
+            # A run that ended badly left its prompt model loaded. It was not
+            # there before that run, so it is not a model to restore.
+            recorded.remove(leftover)
         for model_id in pending:
             if model_id not in recorded:
                 recorded.append(model_id)
@@ -495,6 +507,20 @@ class DreamEngine:
         # restores them at the next start (brief step 7). The worker pid is
         # filled in by _on_worker_start once the subprocess is up (C1).
         self._write_state(recorded, run_active=True)
+        if omlx_listening and self._separate_prompt_model() and self._jobs_needing_model(first_job_id):
+            # Issue #2: the prompt model takes the chat model's place, writes
+            # the prompts, and is unloaded below with everything else.
+            self._set_state_if_active(first_job_id, JobState.UNLOADING)
+            reason = self._free_models()
+            if reason or self._stop_event.is_set():
+                return recorded, reason
+            self._run_prompt_model = self.settings.prompt_model
+            self._write_state(recorded, run_active=True)
+            try:
+                self._load_prompt_model()
+            except OmlxError as exc:
+                for job_id in self._jobs_needing_model(first_job_id):
+                    self._fail_job(job_id, f"could not load the prompt model: {exc}")
         # Write prompts for queued jobs while the LLM is still loaded (brief
         # step 6: "write it before unloading where possible"). A job whose
         # prompt cannot be written is failed individually; the run continues.
@@ -508,8 +534,15 @@ class DreamEngine:
             # proceeds to the images; _end_run still retries the pending
             # models and keeps state.json if oMLX is still down.
             return recorded, ""
+        return recorded, self._free_models()
+
+    def _free_models(self) -> str:
+        """Wait for a quiet moment, unload every loaded model, confirm.
+
+        Returns the reason it failed, or "" when no model is loaded any more.
+        """
         if not self._wait_for_quiescence():
-            return recorded, "no idle window: oMLX never went quiet in time"
+            return "no idle window: oMLX never went quiet in time"
         # Re-read the loaded set: the chat request in _write_prompts may have
         # made oMLX auto-load a model that was not in `recorded` (the real
         # server loads the chat model on the first request, and its default
@@ -520,18 +553,76 @@ class DreamEngine:
             loaded_now = self.omlx.loaded_model_ids()
         except OmlxError as exc:
             # Unknown is not the same as unloaded: fail the run.
-            return recorded, f"could not read loaded models: {exc}"
+            return f"could not read loaded models: {exc}"
         for model_id in loaded_now:
             try:
                 self.omlx.unload(model_id)
             except OmlxUnsupported:
                 continue
             except OmlxError as exc:
-                return recorded, f"unload failed for {model_id}: {exc}"
+                return f"unload failed for {model_id}: {exc}"
         # Confirm they are gone before starting the image (brief step 4).
         if not self._confirm_unloaded(loaded_now):
-            return recorded, "model did not unload"
-        return recorded, ""
+            return "model did not unload"
+        return ""
+
+    def _separate_prompt_model(self) -> bool:
+        """True when a model other than the chat model writes the prompts."""
+        model = self.settings.prompt_model
+        return bool(model) and model != self.settings.omlx_model and self.prompt_writer is not None
+
+    def _load_prompt_model(self) -> None:
+        try:
+            self.omlx.load(self.settings.prompt_model)
+        except OmlxUnsupported:
+            pass  # no load endpoint: the first chat request loads the model
+
+    @staticmethod
+    def _rule_texts(job: Job) -> list[str]:
+        return [job.description, job.edit_base_prompt, job.edit_instruction, job.prompt]
+
+    def _needs_model(self, job: Job) -> bool:
+        """True when a language model must write or judge this job's prompt."""
+        if not job.prompt:
+            return True
+        return not job.content_checked and (
+            content_rule.check(self._rule_texts(job), job.negative_prompt) is Verdict.ASK
+        )
+
+    def _jobs_needing_model(self, first_job_id: str) -> list[str]:
+        with self._lock:
+            job_ids = [first_job_id] + list(self._queue)
+        jobs = [self.store.get(job_id) for job_id in job_ids]
+        return [
+            j.id for j in jobs
+            if j is not None and not j.state.is_terminal and self._needs_model(j)
+        ]
+
+    def _write_and_check(self, job: Job) -> str:
+        """The job's prompt, written if needed, after it passed the content rule."""
+        prompt = job.prompt
+        if not prompt:
+            if self.prompt_writer is None:
+                raise RuntimeError("prompt writing is not available (no prompt writer)")
+            try:
+                if job.edit_base_prompt:
+                    prompt = self.prompt_writer.edit(job.edit_base_prompt, job.edit_instruction)
+                else:
+                    prompt = self.prompt_writer.write(job.description)
+            except Exception as exc:  # noqa: BLE001 - the reason goes on the job
+                raise RuntimeError(f"prompt writing failed: {exc}") from exc
+        texts = [job.description, job.edit_base_prompt, job.edit_instruction, prompt]
+        verdict = content_rule.check(texts, job.negative_prompt)
+        if verdict is Verdict.REFUSE:
+            raise ContentRefused()
+        if verdict is Verdict.ASK:
+            if self.prompt_writer is None:
+                raise ContentUnchecked()
+            if job.negative_prompt.strip():
+                texts.append(f"Must not appear: {job.negative_prompt}")
+            if not self.prompt_writer.judge("\n\n".join(t for t in texts if t)):
+                raise ContentRefused()
+        return prompt
 
     def _write_prompts(self, first_job_id: str) -> None:
         """Write prompts for queued jobs that need them, before unloading.
@@ -554,7 +645,7 @@ class DreamEngine:
             if self._stop_event.is_set():
                 break
             job = self.store.get(job_id)
-            if job is None or job.state.is_terminal or job.prompt:
+            if job is None or job.state.is_terminal or not self._needs_model(job):
                 continue
             # m2: mark the job as writing its prompt while the LLM works.
             # Conditional write (issue #1 item 4): a cancel that lands during
@@ -565,12 +656,7 @@ class DreamEngine:
                 # The job became terminal (e.g. cancelled) before we wrote.
                 continue
             try:
-                if job.edit_base_prompt:
-                    prompt = self.prompt_writer.edit(
-                        job.edit_base_prompt, job.edit_instruction
-                    )
-                else:
-                    prompt = self.prompt_writer.write(job.description)
+                prompt = self._write_and_check(job)
                 # Re-read (issue #1 item 4): a cancel during the blocking write
                 # may have made the job terminal. If so, do not write the prompt
                 # back — the cancel sticks.
@@ -578,11 +664,12 @@ class DreamEngine:
                 if fresh is None or fresh.state.is_terminal:
                     continue
                 fresh.prompt = prompt
+                fresh.content_checked = True
                 fresh.state = JobState.QUEUED
                 fresh.updated_at = time.time()
                 self.store.update_if_active(fresh)
             except Exception as exc:  # noqa: BLE001 - fail the job, keep the run
-                self._fail_job(job_id, f"prompt writing failed: {exc}")
+                self._fail_job(job_id, str(exc))
 
     def _write_prompt_midrun(self, job: Job) -> bool:
         """Write the prompt for a job that arrived mid-run (M3).
@@ -593,9 +680,22 @@ class DreamEngine:
         job was failed or a stop put it back to QUEUED.
         """
         if self.prompt_writer is None or self.omlx is None:
-            self._fail_job(job.id, "prompt writing is not available (no prompt writer)")
+            self._fail_job(
+                job.id,
+                content_rule.UNCHECKED if job.prompt
+                else "prompt writing is not available (no prompt writer)",
+            )
             return False
-        model_id = self.settings.omlx_model
+        separate = self._separate_prompt_model()
+        model_id = self.settings.prompt_model if separate else self.settings.omlx_model
+        memory_on = self.settings.memory.enabled
+        if separate and memory_on:
+            # Someone may have loaded a model while the last image was made.
+            # The prompt model must not join it in memory.
+            if not self._unload_before_image(job):
+                return False
+            self._run_prompt_model = model_id
+            self._write_state(self._run_recorded, run_active=True)
         # m2: WRITING_PROMPT while the LLM works.
         job.state = JobState.WRITING_PROMPT
         job.updated_at = time.time()
@@ -605,19 +705,19 @@ class DreamEngine:
         write_error = ""
         became_terminal = False
         try:
-            if model_id and not self.omlx.is_loaded(model_id):
-                self.omlx.load(model_id)
-                reloaded = True
-            if job.edit_base_prompt:
-                job.prompt = self.prompt_writer.edit(
-                    job.edit_base_prompt, job.edit_instruction
-                )
-            else:
-                job.prompt = self.prompt_writer.write(job.description)
+            # With memory handling off, Dream loads and unloads nothing itself.
+            if memory_on and model_id and not self.omlx.is_loaded(model_id):
+                reloaded = True  # before the call: a failed load may still finish
+                try:
+                    self.omlx.load(model_id)
+                except OmlxUnsupported:
+                    pass
+            job.prompt = self._write_and_check(job)
+            job.content_checked = True
             job.updated_at = time.time()
             became_terminal = not self.store.update_if_active(job)
         except Exception as exc:  # noqa: BLE001 - fail the job, keep the run
-            write_error = f"prompt writing failed: {exc}"
+            write_error = str(exc)
 
         if not reloaded:
             # No model was reloaded, so there is nothing to clean up; report
@@ -668,6 +768,10 @@ class DreamEngine:
         the restore through crash recovery; nothing is silently discarded and
         nothing pretends to be logged (there is no logging infrastructure).
         """
+        if not self._release_prompt_model(recorded):
+            # Loading the recorded models next to it could exhaust the memory.
+            # state.json stays, so the next run or start finishes the job.
+            return
         restore_failed = False
         for model_id in recorded:
             try:
@@ -680,7 +784,32 @@ class DreamEngine:
         if not restore_failed:
             self._clear_state()
 
-    def _wait_for_quiescence(self) -> bool:
+    def _release_prompt_model(self, recorded: list[str]) -> bool:
+        """Make sure the prompt model this run loaded is gone. True when it is.
+
+        Normally it was unloaded right after writing. A failure, a cancel or a
+        stop in between can leave it loaded.
+        """
+        model_id, self._run_prompt_model = self._run_prompt_model, ""
+        if not model_id or model_id in recorded:
+            return True
+        return self._unload_when_quiet(model_id)
+
+    def _unload_when_quiet(self, model_id: str) -> bool:
+        """Unload one model at the next quiet moment, also while stopping."""
+        try:
+            if not self.omlx.is_loaded(model_id):
+                return True
+            if not self._wait_for_quiescence(ignore_stop=True):
+                return False
+            self.omlx.unload(model_id)
+        except (OmlxUnreachable, OmlxUnsupported):
+            return True
+        except OmlxError:
+            return False
+        return self._confirm_unloaded([model_id])
+
+    def _wait_for_quiescence(self, ignore_stop: bool = False) -> bool:
         """Wait until oMLX has had no active request for the grace period.
 
         Returns True if a quiet window was found, False on timeout or stop.
@@ -689,11 +818,15 @@ class DreamEngine:
         *not* quiet (m8): Dream keeps waiting rather than risking an unload
         mid-request.
         """
-        deadline = time.time() + self.settings.memory.max_wait_seconds
+        max_wait = self.settings.memory.max_wait_seconds
         grace = self.settings.memory.grace_period_seconds
+        if ignore_stop:
+            # Used while stopping or starting, where nobody can wait for long.
+            max_wait, grace = min(max_wait, RELEASE_TIMEOUT), min(grace, 1.0)
+        deadline = time.time() + max_wait
         quiet_since: float | None = None
         while True:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() and not ignore_stop:
                 return False
             if time.time() >= deadline:
                 return False
@@ -785,6 +918,7 @@ class DreamEngine:
             "recorded_models": recorded,
             "worker_pid": worker_pid,
             "worker_started_at": worker_started_at,
+            "prompt_model": self._run_prompt_model,
         }
         try:
             self._state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -817,20 +951,21 @@ class DreamEngine:
         except OSError:
             pass
 
-    def _pending_restore(self) -> list[str]:
+    def _pending_restore(self) -> tuple[list[str], str]:
         """Models a previous run/recovery still owes a restore (issue #1 item 7).
 
         Reads state.json: while a run is active its recorded_models are the
         models that must be loaded again. An empty list means nothing is owed.
+        The second value is the prompt model that run had loaded, if any.
         """
         try:
             state = json.loads(self._state_file.read_text())
         except (json.JSONDecodeError, OSError):
-            return []
+            return [], ""
         if not isinstance(state, dict) or not state.get("run_active"):
-            return []
+            return [], ""
         models = state.get("recorded_models", []) or []
-        return [m for m in models if isinstance(m, str)]
+        return [m for m in models if isinstance(m, str)], str(state.get("prompt_model") or "")
 
     def _recover_from_crash(self) -> None:
         """On startup, restore models and kill an orphaned worker from state.json.
@@ -860,7 +995,11 @@ class DreamEngine:
             self._kill_worker(worker_pid)
         memory_on = self.settings.memory.enabled and self.omlx is not None
         restore_ok = True
-        if memory_on and recorded:
+        prompt_model = str(state.get("prompt_model") or "")
+        if memory_on and prompt_model and prompt_model not in recorded:
+            # Dream died while its prompt model was loaded: that one goes first.
+            restore_ok = self._unload_when_quiet(prompt_model)
+        if memory_on and recorded and restore_ok:
             for model_id in recorded:
                 try:
                     if not self.omlx.is_loaded(model_id):
@@ -942,7 +1081,7 @@ class DreamEngine:
 
     def _process_job(self, job: Job) -> None:
         """Ensure the prompt, run the worker, and record the outcome."""
-        if not job.prompt:
+        if self._needs_model(job):
             # A job that arrived mid-run (after the LLM was unloaded) gets its
             # prompt written here (M3); run-start jobs were written by
             # _write_prompts before the unload.
@@ -1163,6 +1302,13 @@ class DreamEngine:
             source_job_id=source_job_id,
             simulate=simulate,
         )
+        if content_rule.check(self._rule_texts(job), job.negative_prompt) is Verdict.REFUSE:
+            # Clear without a model, so nothing is unloaded for it.
+            job.state = JobState.FAILED
+            job.error = content_rule.REFUSED
+            self.store.insert(job)
+            self._run_hook(job)
+            return job
         self.store.insert(job)
         with self._lock:
             self._queue.append(job.id)

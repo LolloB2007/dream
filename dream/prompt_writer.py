@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 
+from dream import content_rule
 from dream.omlx import OmlxClient, OmlxError
 
 # Room for the model's thinking and its answer.
@@ -121,6 +122,28 @@ class PromptWriter:
     def model(self) -> str:
         """The model that writes prompts: the separate one, or the chat model."""
         return self.settings.prompt_model or self.settings.omlx_model
+
+    def judge(self, text: str) -> bool:
+        """Ask the model about the content rule. True when the text is allowed.
+
+        Raises :class:`~dream.content_rule.ContentUnchecked` when there is no
+        clear answer.
+        """
+        messages = [
+            {"role": "system", "content": content_rule.JUDGE_SYSTEM},
+            {"role": "user", "content": f"The request:\n<<<\n{text}\n>>>"},
+        ]
+        try:
+            reply = self.omlx.chat(
+                messages,
+                model=self.model,
+                temperature=0.0,
+                max_tokens=MAX_TOKENS,
+                timeout=self.settings.prompt_writer.timeout_seconds,
+            )
+        except OmlxError as exc:
+            raise content_rule.ContentUnchecked(str(exc)) from exc
+        return content_rule.read_judgement(reply)
 
     def _chat_keeping(self, messages: list[dict], temperature: float, required: list[str]) -> str:
         """Chat, and check that every required text is in the answer unchanged."""

@@ -109,6 +109,7 @@ plugin.
 | step | INTEGER | current step (progress) |
 | total_steps | INTEGER | |
 | eta_seconds | REAL | estimated remaining, from recent step speed |
+| content_checked | INTEGER | 1 once the content rule has passed |
 | simulate | TEXT | test-only worker behaviour hint (None in production) |
 
 Job history (prompts, seeds) is kept here. Saved images are never deleted by
@@ -120,7 +121,7 @@ Dream. Unsaved drafts are deleted after `draft_retention_days` (default 7,
 Written **before unloading** so a killed Dream restores on next start:
 
 ```json
-{"run_active": true, "recorded_models": ["<id>", "..."], "worker_pid": 12345, "worker_started_at": 0.0}
+{"run_active": true, "recorded_models": ["<id>", "..."], "worker_pid": 12345, "worker_started_at": 0.0, "prompt_model": ""}
 ```
 
 Cleared on restore/finish. On startup, if `worker_pid` is set and alive, kill it
@@ -186,6 +187,19 @@ non-empty, and ends when the queue is empty again.
    oMLX client degrades gracefully if load/unload endpoints are missing (404/
    405): memory management becomes a no-op, but prompt writing (chat) still
    works.
+
+### With a separate prompt model (`DREAM_PROMPT_MODEL`)
+
+When it is set and differs from the chat model, points 4 and 6 change: record →
+quiescence → unload → load the prompt model → write (and judge) prompts →
+quiescence → unload → images → restore. At most one model is loaded at any
+moment, and none during an image. `state.json` carries `prompt_model`, so a
+restart after a crash unloads it before restoring. If it cannot be unloaded
+because someone is using it, the restore waits: `state.json` stays, and the
+next run or start finishes it.
+
+oMLX answers 409 while a model is still unloading (repeated for 30 s) and 507
+when a model does not fit (not repeated; the job fails).
 
 ### Restore-once invariant
 
