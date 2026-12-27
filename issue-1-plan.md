@@ -26,7 +26,7 @@ Tick an entry only after its commit lands **and** the full suite is green.
 - [x] Item 3: queue survives a restart
 - [x] Item 4: cancel always sticks
 - [x] Item 5: refusals and empty replies fail the job
-- [ ] Final check: full suite, and every "Expected" in Part 1 proven by a test
+- [x] Final check: full suite, and every "Expected" in Part 1 proven by a test
 
 (Part 2 deliberately has no checkboxes yet — it is scheduled after the first
 real run.)
