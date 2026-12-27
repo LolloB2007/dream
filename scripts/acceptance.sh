@@ -188,6 +188,9 @@ write_report() { # write_report VERDICT
     else
       printf -- '- Exists: no\n'
     fi
+    if [ -n "${UP_RESULT:-}" ]; then
+      printf '\n## Upscale\n\n- Job id: %s\n- Result: %s\n' "${UP_ID:-<none>}" "$UP_RESULT"
+    fi
     printf '\n## Memory hand-off\n\n'
     printf 'Models loaded before the run:\n'
     list_or_none "$MODELS_BEFORE"
@@ -375,6 +378,69 @@ done
 DURATION=$((SECONDS - T0))
 say "job finished: $J_STATE (${DURATION}s)"
 
+# --- optional upscale -------------------------------------------------------
+
+png_size() { # png_size FILE — prints WIDTHxHEIGHT from the PNG header
+  uv run python -c '
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    print("%dx%d" % struct.unpack(">II", f.read(24)[16:24]))
+' "$1" 2>/dev/null
+}
+
+upscale_failed() { UP_RESULT="FAIL — $1"; say "upscale: $1"; }
+
+run_upscale() {
+  local source_id="$JOB_ID" source_sum before after up_json started path peak
+  source_sum="$(shasum -a 256 "$J_PATH" | cut -d' ' -f1)"
+  before="$(png_size "$J_PATH")"
+  started=$SECONDS
+  up_json="$(dream_api POST "/jobs/$source_id/upscale" '{"factor": 2}')"
+  UP_ID="$(printf '%s' "$up_json" | json_get job_id)"
+  if [ -z "$UP_ID" ]; then
+    upscale_failed "the request was refused: $up_json"
+    return
+  fi
+  say "upscale submitted: $UP_ID"
+  JOB_ID="$UP_ID" # an interrupt cancels this job now
+  local state="" udeadline=$((SECONDS + JOB_TIMEOUT))
+  while :; do
+    up_json="$(dream_api GET "/jobs/$UP_ID")"
+    state="$(printf '%s' "$up_json" | json_get state)"
+    case "$state" in done | failed | cancelled) break ;; esac
+    if [ "$SECONDS" -ge "$udeadline" ]; then
+      dream_api POST "/jobs/$UP_ID/cancel" >/dev/null 2>&1 || true
+      state="timeout"
+      break
+    fi
+    say "  ${state:-no answer}  $((SECONDS - started))s"
+    sleep "$POLL_SECONDS"
+  done
+  JOB_ID="$source_id"
+  if [ "$state" != "done" ]; then
+    upscale_failed "$state: $(printf '%s' "$up_json" | json_get error)"
+    return
+  fi
+  path="$(printf '%s' "$up_json" | json_get path)"
+  peak="$(printf '%s' "$up_json" | json_get peak_memory_gb)"
+  after="$(png_size "$path")"
+  if [ "$after" != "$((${before%x*} * 2))x$((${before#*x} * 2))" ]; then
+    upscale_failed "$before became ${after:-unreadable}, not twice as large"
+  elif [ "$(shasum -a 256 "$J_PATH" | cut -d' ' -f1)" != "$source_sum" ]; then
+    upscale_failed "the original image changed"
+  else
+    UP_RESULT="$before to $after in $((SECONDS - started))s, peak memory ${peak} GB; original unchanged"
+    say "upscale: $UP_RESULT"
+  fi
+}
+
+UP_ID="" UP_RESULT=""
+if [ "$J_STATE" = "done" ] && [ -f "$J_PATH" ] && [ -n "${DREAM_UPSCALE_MODEL:-}" ]; then
+  if ask "upscale this image by 2 as well (loads the 9.3 GB SeedVR2 model)? [y/N]"; then
+    run_upscale
+  fi
+fi
+
 # --- verify the image -------------------------------------------------------
 
 if [ "$J_STATE" = "done" ] && [ -n "$J_PATH" ] && [ -f "$J_PATH" ]; then
@@ -413,6 +479,9 @@ fi
 if [ "$IMAGE_OK" -ne 1 ]; then
   REASONS="${REASONS}image file missing or unreadable: ${J_PATH:-<none>}\n"
 fi
+case "$UP_RESULT" in
+  FAIL*) REASONS="${REASONS}upscale: ${UP_RESULT#FAIL — }\n" ;;
+esac
 if [ -n "$MODELS_BEFORE" ] && [ "$RESTORED" -ne 1 ]; then
   REASONS="${REASONS}models not restored\n"
 fi

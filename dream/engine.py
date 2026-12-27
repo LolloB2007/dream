@@ -49,7 +49,7 @@ from pathlib import Path
 
 from dream import content_rule
 from dream.content_rule import ContentRefused, ContentUnchecked, Verdict
-from dream.models import Job, JobState
+from dream.models import Job, JobKind, JobState
 from dream.omlx import OmlxError, OmlxUnreachable, OmlxUnsupported
 from dream.settings import Settings
 from dream.storage import JobStore
@@ -64,6 +64,13 @@ DEFAULT_HEIGHT = 1024
 # is not really an image; above 4096 the memory cost is not worth the risk.
 MIN_SIZE = 64
 MAX_SIZE = 4096
+
+# How much larger an upscale may be.
+MIN_FACTOR = 2
+MAX_FACTOR = 4
+
+# How a worker is recognised by its command line after a crash.
+WORKER_SCRIPTS = ("mflux_worker", "mflux_upscale_worker")
 
 # How often the processing thread polls oMLX and the worker. Kept small so the
 # memory tests run fast; the real service could raise it via settings later.
@@ -127,6 +134,7 @@ class DreamEngine:
         omlx=None,
         worker=None,
         prompt_writer=None,
+        upscaler=None,
     ):
         self.settings = settings
         self.store = store or JobStore(settings.state_dir / "dream.db")
@@ -136,6 +144,7 @@ class DreamEngine:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.omlx = omlx
         self.worker = worker
+        self.upscaler = upscaler
         self.prompt_writer = prompt_writer
         self._queue: deque[str] = deque()
         # A Condition (not a plain Lock) so the processing thread can wait for
@@ -243,6 +252,10 @@ class DreamEngine:
         src = self.store.get(source_job_id)
         if src is None:
             raise JobNotFound(source_job_id)
+        if src.kind is JobKind.UPSCALE:
+            raise DreamError(
+                f"an upscaled image has no prompt to change; change the original, {src.source_job_id}"
+            )
         return self._create_job(
             mode=src.mode,
             seed=src.seed,
@@ -252,6 +265,40 @@ class DreamEngine:
             edit_instruction=instruction,
             source_job_id=source_job_id,
         )
+
+    def upscale(self, source_job_id: str, factor: int = MIN_FACTOR, simulate: str = "") -> Job:
+        """Enqueue a larger version of a finished image. The original stays."""
+        if not self.settings.upscale_model:
+            raise DreamError("upscaling is not set up: set DREAM_UPSCALE_MODEL in .env")
+        src = self._require(source_job_id)
+        if not MIN_FACTOR <= factor <= MAX_FACTOR:
+            raise DreamError(f"factor must be between {MIN_FACTOR} and {MAX_FACTOR}, got {factor}")
+        if src.state is not JobState.DONE:
+            raise DreamError(f"job {source_job_id} is {src.state.value}; only a finished image can be upscaled")
+        if not src.path or not Path(src.path).is_file():
+            raise DreamError(f"the image of job {source_job_id} is gone")
+        width, height = _png_size(Path(src.path)) or (src.width, src.height)
+        width, height = width * factor, height * factor
+        if max(width, height) > MAX_SIZE:
+            raise DreamError(
+                f"the result would be {width}x{height}; the limit is {MAX_SIZE} pixels on the long side"
+            )
+        now = time.time()
+        return self._enqueue(Job(
+            id=uuid.uuid4().hex,
+            created_at=now,
+            updated_at=now,
+            state=JobState.QUEUED,
+            mode="upscale",
+            kind=JobKind.UPSCALE,
+            factor=factor,
+            seed=src.seed,
+            width=width,
+            height=height,
+            source_job_id=source_job_id,
+            content_checked=True,  # its source passed the rule
+            simulate=simulate,
+        ))
 
     def cancel(self, job_id: str) -> bool:
         """Cancel a job. Returns True if it was cancelled, False otherwise.
@@ -583,6 +630,8 @@ class DreamEngine:
 
     def _needs_model(self, job: Job) -> bool:
         """True when a language model must write or judge this job's prompt."""
+        if job.kind is JobKind.UPSCALE:
+            return False
         if not job.prompt:
             return True
         return not job.content_checked and (
@@ -1052,7 +1101,7 @@ class DreamEngine:
             return False
         if out.returncode != 0:
             return False
-        return "mflux_worker" in out.stdout
+        return any(f"{name}.py" in out.stdout for name in WORKER_SCRIPTS)
 
     @staticmethod
     def _kill_worker(pid: int) -> None:
@@ -1098,17 +1147,24 @@ class DreamEngine:
         # model resident; if it cannot be freed, fail the job, do not generate.
         if not self._unload_before_image(job):
             return
+        if job.kind is JobKind.UPSCALE:
+            worker = self.upscaler
+            spec, problem = self._build_upscale_spec(job)
+            if problem:
+                self._fail_job(job.id, problem)
+                return
+        else:
+            worker, spec = self.worker, self._build_spec(job)
         job.state = JobState.GENERATING
-        job.updated_at = time.time()
+        job.started_at = job.updated_at = time.time()
         # Conditional write (issue #1 item 4): a cancel that landed while the
         # prompt was being written (or between the read and here) must not be
         # overwritten. If the job became terminal, do not run it.
         if not self.store.update_if_active(job):
             return
-        spec = self._build_spec(job)
         with self._lock:
             self._current_job_id = job.id
-            self._current_worker = self.worker
+            self._current_worker = worker
         # Recent per-step durations, for the ETA (M1).
         recent_steps: deque[float] = deque(maxlen=5)
 
@@ -1127,10 +1183,10 @@ class DreamEngine:
             # Conditional write (m7): never clobber a terminal state.
             self.store.update_if_active(current)
 
-        if self.worker is None:
+        if worker is None:
             result = WorkerResult(error="no image worker configured")
         else:
-            self.worker.reset_cancel()
+            worker.reset_cancel()
 
             # Re-check the cancel flag (issue #1 item 4): a cancel that landed
             # after the worker was made current but before/during reset_cancel()
@@ -1142,7 +1198,7 @@ class DreamEngine:
                     self._current_job_id = ""
                     self._current_worker = None
                     return
-            result = self.worker.run(
+            result = worker.run(
                 spec,
                 on_start=self._on_worker_start,
                 on_progress=on_progress,
@@ -1159,6 +1215,7 @@ class DreamEngine:
         elif result.done:
             current.state = JobState.DONE
             current.path = result.path
+            current.peak_memory_gb = result.peak_memory_gb
         else:
             current.state = JobState.FAILED
             current.error = result.error
@@ -1183,6 +1240,23 @@ class DreamEngine:
             "mode": job.mode,
             "simulate": job.simulate,
         }
+
+    def _build_upscale_spec(self, job: Job) -> tuple[dict, str]:
+        """The upscale worker's spec, or the reason there is none.
+
+        The source is looked up now, not at submit: saving it moves the file.
+        """
+        src = self.store.get(job.source_job_id)
+        if src is None or not src.path or not Path(src.path).is_file():
+            return {}, f"the image of job {job.source_job_id} is gone"
+        return {
+            "source_path": src.path,
+            "factor": job.factor,
+            "seed": job.seed,
+            "model_path": self.settings.upscale_model,
+            "output_path": str(self.drafts_dir / f"{job.id}.png"),
+            "simulate": job.simulate,
+        }, ""
 
     def _fail_job(self, job_id: str, reason: str) -> None:
         job = self.store.get(job_id)
@@ -1309,11 +1383,26 @@ class DreamEngine:
             self.store.insert(job)
             self._run_hook(job)
             return job
+        return self._enqueue(job)
+
+    def _enqueue(self, job: Job) -> Job:
         self.store.insert(job)
         with self._lock:
             self._queue.append(job.id)
             self._lock.notify()  # wake the processing thread
         return job
+
+
+def _png_size(path: Path) -> tuple[int, int] | None:
+    """Width and height from a PNG header, or None if it is not a PNG."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(24)
+    except OSError:
+        return None
+    if len(head) < 24 or not head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
 
 
 def _random_seed() -> int:

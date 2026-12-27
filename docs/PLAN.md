@@ -110,11 +110,18 @@ plugin.
 | total_steps | INTEGER | |
 | eta_seconds | REAL | estimated remaining, from recent step speed |
 | content_checked | INTEGER | 1 once the content rule has passed |
+| kind | TEXT | `image` / `upscale` |
+| factor | INTEGER | how many times larger an upscale is; 0 for images |
+| started_at | REAL | when the worker started |
+| peak_memory_gb | REAL | reported by the worker |
 | simulate | TEXT | test-only worker behaviour hint (None in production) |
 
 Job history (prompts, seeds) is kept here. Saved images are never deleted by
 Dream. Unsaved drafts are deleted after `draft_retention_days` (default 7,
 `0` = never).
+
+Columns added after the first release are added to older databases at start
+(`_ADDED_COLUMNS` in `storage.py`).
 
 ### Runtime state file (`state_dir/state.json`)
 
@@ -272,6 +279,21 @@ The engine reads lines, updates `step`/`total`/`eta_seconds` (ETA from recent
 
 The engine sits behind a small interface (`WorkerLauncher`) so another model or
 engine can be added without touching the queue.
+
+### Upscale worker (`mflux_upscale_worker.py`)
+
+Same protocol; spec fields `source_path`, `factor`, `seed`, `model_path`,
+`output_path`. Checked against MFlux 0.25.0 and the int8 build:
+
+- MFlux's loader does not know this build's file names, so the worker builds the
+  transformer from `config.json` (`transformer_overrides`, `quantization`) and
+  assembles `SeedVR2` itself. All 1714 transformer and 250 VAE weights must
+  match by name and shape, or it stops.
+- `ScaleFactor` rounds the short side down to a multiple of 16. The worker passes
+  the short side as an int, which is exact, and checks the size of the result.
+- Only pixels are written, so metadata of the source cannot reach the result.
+- One step means no point to notice a cancel: no SIGTERM handler, and the
+  launcher sends SIGKILL after 5 s.
 
 ## 8. Interfaces
 

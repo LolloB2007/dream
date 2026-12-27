@@ -27,6 +27,13 @@ class JobState(str, enum.Enum):
         return self in (JobState.DONE, JobState.FAILED, JobState.CANCELLED)
 
 
+class JobKind(str, enum.Enum):
+    """What a job makes: a new image, or a larger version of one."""
+
+    IMAGE = "image"
+    UPSCALE = "upscale"
+
+
 @dataclass
 class Mode:
     """One generation mode (draft, final, or a user-added one).
@@ -70,6 +77,12 @@ class Job:
     step: int = 0
     total_steps: int = 0
     eta_seconds: float = 0.0
+    kind: JobKind = JobKind.IMAGE
+    # How many times larger an upscale is; 0 for images.
+    factor: int = 0
+    # When the worker started. An upscale has no steps, so this is its progress.
+    started_at: float = 0.0
+    peak_memory_gb: float = 0.0
     # True once the content rule has passed for the texts of this job.
     content_checked: bool = False
     # Test-only hint describing how the fake worker should behave. Empty in

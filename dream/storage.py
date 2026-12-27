@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from dream.models import Job, JobState
+from dream.models import Job, JobKind, JobState
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -40,7 +40,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     total_steps     INTEGER NOT NULL DEFAULT 0,
     eta_seconds     REAL NOT NULL DEFAULT 0.0,
     simulate        TEXT NOT NULL DEFAULT '',
-    content_checked INTEGER NOT NULL DEFAULT 0
+    content_checked INTEGER NOT NULL DEFAULT 0,
+    kind            TEXT NOT NULL DEFAULT 'image',
+    factor          INTEGER NOT NULL DEFAULT 0,
+    started_at      REAL NOT NULL DEFAULT 0.0,
+    peak_memory_gb  REAL NOT NULL DEFAULT 0.0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC);
 """
@@ -49,6 +53,10 @@ CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC);
 # existing table as it is, so these are added to older databases at start.
 _ADDED_COLUMNS = {
     "content_checked": "INTEGER NOT NULL DEFAULT 0",
+    "kind": "TEXT NOT NULL DEFAULT 'image'",
+    "factor": "INTEGER NOT NULL DEFAULT 0",
+    "started_at": "REAL NOT NULL DEFAULT 0.0",
+    "peak_memory_gb": "REAL NOT NULL DEFAULT 0.0",
 }
 
 # Column order used for INSERT/UPDATE and for row -> Job mapping.
@@ -75,6 +83,10 @@ _COLUMNS = (
     "eta_seconds",
     "simulate",
     "content_checked",
+    "kind",
+    "factor",
+    "started_at",
+    "peak_memory_gb",
 )
 
 
@@ -102,6 +114,10 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         eta_seconds=row["eta_seconds"],
         simulate=row["simulate"],
         content_checked=bool(row["content_checked"]),
+        kind=JobKind(row["kind"]),
+        factor=row["factor"],
+        started_at=row["started_at"],
+        peak_memory_gb=row["peak_memory_gb"],
     )
 
 
@@ -258,6 +274,8 @@ class JobStore:
             value = getattr(job, col)
             if col == "state":
                 value = value.value if isinstance(value, JobState) else value
+            elif col == "kind":
+                value = JobKind(value).value
             elif col in ("saved", "content_checked"):
                 value = 1 if value else 0
             out.append(value)

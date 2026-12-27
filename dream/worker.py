@@ -5,11 +5,13 @@ spec to a worker and reads back JSON lines. This keeps the queue decoupled from
 the engine, so another model or engine can be added without touching the queue
 (brief: "Keep the engine behind a small interface").
 
-Two implementations:
+Implementations:
 
 - :class:`~dream.worker.WorkerLauncher` (Step 5) — the real one. Writes a spec
   JSON file, spawns ``<mflux_python> <mflux_worker.py> <spec>``, reads the
   worker's JSON-line progress from stdout, and confirms the process is gone.
+- the same launcher with ``mflux_upscale_worker.py`` for upscales. Its spec has
+  ``source_path``, ``factor``, ``seed``, ``model_path`` and ``output_path``.
 - ``tests/fake_worker.py`` — the test double used by the memory-handling tests.
 
 The worker protocol (docs/PLAN.md §7):
@@ -204,8 +206,16 @@ class WorkerLauncher(ImageWorker):
     progress from stdout, and confirms the process is gone before returning.
     """
 
-    def __init__(self, python_path: str, worker_script: Path | None = None):
+    def __init__(
+        self,
+        python_path: str,
+        worker_script: Path | None = None,
+        kill_after: float | None = None,
+    ):
         super().__init__()
+        # Seconds between a cancel and SIGKILL. None: the worker is trusted to
+        # stop at its next step.
+        self.kill_after = kill_after
         self.python_path = python_path
         self.worker_script = Path(worker_script) if worker_script else (
             Path(__file__).parent / "mflux_worker.py"
@@ -219,11 +229,21 @@ class WorkerLauncher(ImageWorker):
     def request_cancel(self) -> None:
         # Signal the subprocess too, so a mid-image cancel actually stops it.
         super().request_cancel()
-        if self._proc is not None:
-            try:
-                self._proc.terminate()
-            except Exception:
-                pass
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        if self.kill_after is not None:
+            threading.Thread(target=self._kill_later, args=(proc,), daemon=True).start()
+
+    def _kill_later(self, proc: subprocess.Popen) -> None:
+        try:
+            proc.wait(timeout=self.kill_after)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
     def force_stop(self, timeout: float) -> None:
         """Wait for the worker subprocess to exit; SIGKILL it if it does not.
@@ -256,6 +276,9 @@ class WorkerLauncher(ImageWorker):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            if self._cancel.is_set():
+                # The cancel came just before the process existed.
+                self.request_cancel()
             # Issue #1 item 8: drain stderr concurrently. An unread stderr pipe
             # fills up and blocks a worker that writes a lot to it, and the
             # crash output is lost. Keep the last lines to surface on failure.

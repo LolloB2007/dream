@@ -25,6 +25,7 @@ def build_settings(
     api_token: str = "",
     omlx_api_key: str = "",
     prompt_model: str = "",
+    upscale_model: str = "",
 ) -> Settings:
     """Build a :class:`Settings` for tests.
 
@@ -37,6 +38,7 @@ def build_settings(
         "omlx_url": "http://127.0.0.1:1",  # never contacted; tests use the fake
         "omlx_model": "",
         "prompt_model": prompt_model,
+        "upscale_model": upscale_model,
         "api_port": 1,
         "mflux_python": "/usr/bin/false",  # never executed in these tests
         "model_path": "",

@@ -104,7 +104,7 @@ def api_server(tmp_path):
     engine.store.close()
 
 
-def test_the_six_tools_are_registered(api_server):
+def test_the_seven_tools_are_registered(api_server):
     url, settings, engine = api_server
     client = ApiClient(url, settings.api_token)
     tools = asyncio.run(create_server(client).list_tools())
@@ -115,6 +115,7 @@ def test_the_six_tools_are_registered(api_server):
         "cancel_job",
         "save_image",
         "change_image",
+        "upscale_image",
     }
 
 

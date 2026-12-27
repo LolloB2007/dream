@@ -105,6 +105,7 @@ uv run dream submit --description "a red fox crossing a snowy forest at dawn"
 uv run dream submit --prompt "a finished prompt, skips the LLM" --mode final --seed 42
 uv run dream watch <job_id>        # poll until the job finishes
 uv run dream list                  # recent jobs
+uv run dream upscale <job_id>      # a 2x larger version, as a new job (--factor 2-4)
 uv run dream save <job_id>         # move a finished draft to the output folder
 uv run dream cancel <job_id>
 ```
@@ -125,6 +126,7 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 | `/jobs/{id}/cancel` | POST | cancel a queued or generating job |
 | `/jobs/{id}/save` | POST | move a finished draft to the output folder |
 | `/jobs/{id}/change` | POST | edit an earlier job's prompt with an instruction; the new job reuses its seed, size and mode (**experimental**, see below) |
+| `/jobs/{id}/upscale` | POST | make a larger version of a finished image (optional `factor`, 2 to 4); returns a new job id (202) |
 | `/jobs/{id}` | DELETE | delete the record and the draft file (refuses to delete saved images) |
 | `/health` | GET | liveness |
 
@@ -134,8 +136,8 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 uv run python -m dream.mcp_server
 ```
 
-A stdio MCP server exposing six tools: `generate_image`, `get_job`,
-`list_jobs`, `cancel_job`, `save_image`, `change_image`. It reads
+A stdio MCP server exposing seven tools: `generate_image`, `get_job`,
+`list_jobs`, `cancel_job`, `save_image`, `change_image`, `upscale_image`. It reads
 `DREAM_API_URL` (or `DREAM_API_PORT`) and `DREAM_API_TOKEN` from the
 environment or `.env`.
 
@@ -155,6 +157,23 @@ and are deleted after `draft_retention_days` (default 7, `0` = never). On
 save the file moves to `DREAM_OUTPUT_DIR`. Saved images are never deleted by
 Dream. The prompt is never embedded in the image (metadata embedding is off).
 
+## Upscaling
+
+`dream upscale <job_id>` enlarges a finished image with SeedVR2 7B, which runs
+on MFlux. Set `DREAM_UPSCALE_MODEL` to the folder of
+[`benc0/SeedVR2-7B-mlx-int8`](https://huggingface.co/benc0/SeedVR2-7B-mlx-int8)
+(9.3 GB, Apache 2.0); without it, upscale requests are refused.
+
+- The original never changes. The result is a new draft with its own id;
+  `source_job_id` points to the original.
+- Only images that Dream made can be upscaled, by job id.
+- The factor is 2, 3 or 4, and the long side of the result is at most 4096
+  pixels.
+- It waits in the same queue as images, with the same memory hand-off.
+- SeedVR2 works in one step, so there is no step count: `watch` shows how long
+  it has been running. A cancel ends the process at once.
+- To change an upscaled image, change the original and upscale again.
+
 ## Configuration
 
 `config.toml` (safe to commit):
@@ -171,7 +190,8 @@ Dream. The prompt is never embedded in the image (metadata embedding is off).
 `DREAM_OMLX_MODEL`, `DREAM_PROMPT_MODEL` (optional: a separate, smaller model
 that writes prompts; when empty, `DREAM_OMLX_MODEL` writes them),
 `DREAM_API_TOKEN`, `DREAM_API_PORT`, `DREAM_MFLUX_PYTHON`,
-`DREAM_MODEL_PATH`, `DREAM_TURBO_ADAPTER`, `DREAM_OUTPUT_DIR`,
+`DREAM_MODEL_PATH`, `DREAM_TURBO_ADAPTER`, `DREAM_UPSCALE_MODEL` (optional),
+`DREAM_OUTPUT_DIR`,
 `DREAM_STATE_DIR`, `DREAM_HOOK`.
 
 ### Hook
@@ -194,7 +214,8 @@ generation: it runs against a fake oMLX HTTP server and a fake image worker.
 The real end-to-end run on real hardware is `scripts/acceptance.sh` — it asks
 before touching anything, submits one real image job, verifies the image and
 the model restore, writes `acceptance-report.md` (git-ignored), and cancels
-the job on interrupt so the models are restored.
+the job on interrupt so the models are restored. With `DREAM_UPSCALE_MODEL`
+set, it then offers to upscale that image and checks the result.
 
 ## Known limits
 

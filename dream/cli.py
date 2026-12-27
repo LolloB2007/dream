@@ -3,7 +3,7 @@
 ``dream serve`` runs the service in the foreground (the engine plus the HTTP
 API). ``dream start`` / ``dream stop`` manage it in the background. Every
 other subcommand is a thin HTTP client of the API: ``submit``, ``watch``,
-``list``, ``save``, ``cancel``.
+``list``, ``save``, ``upscale``, ``cancel``.
 
 The client commands read the API URL and bearer credential from the
 environment or ``.env`` (``DREAM_API_URL`` / ``DREAM_API_PORT`` and
@@ -158,6 +158,9 @@ class ApiClient:
     def change(self, job_id: str, instruction: str) -> dict:
         return self._request("POST", f"/jobs/{job_id}/change", json={"instruction": instruction})
 
+    def upscale(self, job_id: str, factor: int = 2) -> dict:
+        return self._request("POST", f"/jobs/{job_id}/upscale", json={"factor": factor})
+
     def delete(self, job_id: str) -> dict:
         return self._request("DELETE", f"/jobs/{job_id}")
 
@@ -184,7 +187,14 @@ def cmd_serve(args) -> int:
     worker_script = os.environ.get("DREAM_WORKER_SCRIPT") or None
     worker = WorkerLauncher(settings.mflux_python, worker_script=worker_script)
     prompt_writer = PromptWriter(omlx, settings)
-    engine = DreamEngine(settings, omlx=omlx, worker=worker, prompt_writer=prompt_writer)
+    upscaler = WorkerLauncher(
+        settings.mflux_python,
+        worker_script=Path(__file__).parent / "mflux_upscale_worker.py",
+        kill_after=5.0,  # it has no step at which it could notice a cancel
+    )
+    engine = DreamEngine(
+        settings, omlx=omlx, worker=worker, prompt_writer=prompt_writer, upscaler=upscaler
+    )
     # Prune unsaved drafts older than the retention window (0 = never).
     if settings.draft_retention_days > 0:
         engine.store.cleanup_drafts(settings.draft_retention_days)
@@ -322,6 +332,17 @@ def cmd_submit(args) -> int:
     return 0
 
 
+def _progress(job: dict) -> str:
+    """Steps and time left, or the running time for a job without steps."""
+    total = job.get("total_steps", 0)
+    if total:
+        return f"step {job.get('step', 0)}/{total}  ~{job.get('eta_seconds', 0.0):.0f}s left"
+    started = job.get("started_at", 0.0)
+    if job["state"] == "generating" and started:
+        return f"running for {max(0.0, time.time() - started):.0f}s"
+    return ""
+
+
 def cmd_watch(args) -> int:
     client = _client(args)
     while True:
@@ -331,10 +352,7 @@ def cmd_watch(args) -> int:
             detail = job.get("path") or job.get("error") or ""
             print(f"{state}: {detail}")
             return 0 if state == "done" else 1
-        step = job.get("step", 0)
-        total = job.get("total_steps", 0)
-        eta = job.get("eta_seconds", 0.0)
-        print(f"{state}  step {step}/{total}  ~{eta:.0f}s left", flush=True)
+        print(f"{state}  {_progress(job)}".rstrip(), flush=True)
         time.sleep(args.interval)
 
 
@@ -347,6 +365,8 @@ def cmd_list(args) -> int:
         return 0
     for job in jobs:
         prompt = (job.get("prompt") or job.get("description") or "")[:48]
+        if job.get("kind") == "upscale":
+            prompt = f"{job['factor']}x of {job['source_job_id']}"
         print(f"{job['id']}  {job['state']:<10}  {prompt}")
     return 0
 
@@ -355,6 +375,11 @@ def cmd_save(args) -> int:
     client = _client(args)
     job = client.save(args.job_id)
     print(job.get("path", ""))
+    return 0
+
+
+def cmd_upscale(args) -> int:
+    print(_client(args).upscale(args.job_id, args.factor)["job_id"])
     return 0
 
 
@@ -396,6 +421,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("save", help="save a finished draft to the output folder")
     p.add_argument("job_id")
 
+    p = sub.add_parser("upscale", help="make a larger version of a finished image")
+    p.add_argument("job_id")
+    p.add_argument("--factor", type=int, default=2, help="2 (default), 3 or 4")
+
     p = sub.add_parser("cancel", help="cancel a queued or generating job")
     p.add_argument("job_id")
 
@@ -413,6 +442,7 @@ def main(argv: list[str] | None = None) -> int:
         "watch": cmd_watch,
         "list": cmd_list,
         "save": cmd_save,
+        "upscale": cmd_upscale,
         "cancel": cmd_cancel,
     }
     try:

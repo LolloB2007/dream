@@ -41,10 +41,15 @@ class ChangeRequest(BaseModel):
     instruction: str
 
 
+class UpscaleRequest(BaseModel):
+    factor: int = 2
+
+
 def _job_to_dict(job: Job) -> dict:
     """Serialise a job. Never includes the API token or the oMLX key."""
     return {
         "id": job.id,
+        "kind": job.kind.value,
         "state": job.state.value,
         "prompt": job.prompt,
         "description": job.description,
@@ -59,6 +64,9 @@ def _job_to_dict(job: Job) -> dict:
         "total_steps": job.total_steps,
         "eta_seconds": job.eta_seconds,
         "source_job_id": job.source_job_id,
+        "factor": job.factor,
+        "started_at": job.started_at,
+        "peak_memory_gb": job.peak_memory_gb,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -164,6 +172,16 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
     def change_job(job_id: str, req: ChangeRequest) -> dict:
         try:
             job = engine.change(job_id, req.instruction)
+        except JobNotFound as exc:
+            raise HTTPException(status_code=404, detail="job not found") from exc
+        except DreamError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"job_id": job.id, "state": job.state.value}
+
+    @app.post("/jobs/{job_id}/upscale", status_code=202, dependencies=auth)
+    def upscale_job(job_id: str, req: UpscaleRequest | None = None) -> dict:
+        try:
+            job = engine.upscale(job_id, (req or UpscaleRequest()).factor)
         except JobNotFound as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
         except DreamError as exc:

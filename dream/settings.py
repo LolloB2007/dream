@@ -69,6 +69,9 @@ class Settings:
     memory: MemorySettings
     prompt_writer: PromptWriterSettings
 
+    # Folder of the SeedVR2 build (.env, optional). Empty: no upscaling.
+    upscale_model: str = ""
+
     def mode(self, name: str | None) -> Mode:
         """Return the named mode, or the default mode when ``name`` is None."""
         key = name or self.default_mode
@@ -116,6 +119,7 @@ def _env(env_file: Path | None) -> dict[str, str]:
         "DREAM_OMLX_API_KEY",
         "DREAM_OMLX_MODEL",
         "DREAM_PROMPT_MODEL",
+        "DREAM_UPSCALE_MODEL",
         "DREAM_API_PORT",
         "DREAM_TURBO_ADAPTER",
         "DREAM_STATE_DIR",
@@ -227,4 +231,5 @@ def load_settings(
         modes=modes,
         memory=memory,
         prompt_writer=prompt_writer,
+        upscale_model=env.get("DREAM_UPSCALE_MODEL", "").strip(),
     )
