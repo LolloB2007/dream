@@ -52,6 +52,7 @@ class Settings:
     omlx_url: str
     omlx_api_key: str
     omlx_model: str
+    prompt_model: str
     api_token: str
     api_port: int
     mflux_python: str
@@ -114,6 +115,7 @@ def _env(env_file: Path | None) -> dict[str, str]:
     for key in list(_REQUIRED_ENV) + [
         "DREAM_OMLX_API_KEY",
         "DREAM_OMLX_MODEL",
+        "DREAM_PROMPT_MODEL",
         "DREAM_API_PORT",
         "DREAM_TURBO_ADAPTER",
         "DREAM_STATE_DIR",
@@ -211,6 +213,7 @@ def load_settings(
         omlx_url=env["DREAM_OMLX_URL"].rstrip("/"),
         omlx_api_key=env.get("DREAM_OMLX_API_KEY", ""),
         omlx_model=env.get("DREAM_OMLX_MODEL", ""),
+        prompt_model=env.get("DREAM_PROMPT_MODEL", ""),
         api_token=env["DREAM_API_TOKEN"],
         api_port=int(env.get("DREAM_API_PORT") or 8765),
         mflux_python=env["DREAM_MFLUX_PYTHON"],

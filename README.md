@@ -131,7 +131,9 @@ Dream. The prompt is never embedded in the image (metadata embedding is off).
   code defaults and can be overridden
 
 `.env` (secrets / machine-specific): `DREAM_OMLX_URL`, `DREAM_OMLX_API_KEY`,
-`DREAM_OMLX_MODEL`, `DREAM_API_TOKEN`, `DREAM_API_PORT`, `DREAM_MFLUX_PYTHON`,
+`DREAM_OMLX_MODEL`, `DREAM_PROMPT_MODEL` (optional: a separate, smaller model
+that writes prompts; when empty, `DREAM_OMLX_MODEL` writes them),
+`DREAM_API_TOKEN`, `DREAM_API_PORT`, `DREAM_MFLUX_PYTHON`,
 `DREAM_MODEL_PATH`, `DREAM_TURBO_ADAPTER`, `DREAM_OUTPUT_DIR`,
 `DREAM_STATE_DIR`, `DREAM_HOOK`.
 

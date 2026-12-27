@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -176,3 +177,42 @@ def test_missing_config_file(tmp_path):
     with pytest.raises(SettingsError) as excinfo:
         load_settings(env_file=env_file, config_file=tmp_path / "nope.toml")
     assert "not found" in str(excinfo.value)
+
+
+def test_prompt_model_setting(tmp_path, monkeypatch):
+    # Issue #2 step 1: DREAM_PROMPT_MODEL is optional. When set, it lands in
+    # Settings.prompt_model; when absent or empty, the field is "". The
+    # process environment overrides the .env file like every other key.
+    env_file, config_file = _write(
+        tmp_path, env=MINIMAL_ENV + "DREAM_PROMPT_MODEL=small-prompt-model\n"
+    )
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.prompt_model == "small-prompt-model"
+
+    # Absent -> ""
+    env_file, config_file = _write(tmp_path)
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.prompt_model == ""
+
+    # Empty -> ""
+    env_file, config_file = _write(
+        tmp_path, env=MINIMAL_ENV + "DREAM_PROMPT_MODEL=\n"
+    )
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.prompt_model == ""
+
+    # The process environment wins over the .env file.
+    monkeypatch.setenv("DREAM_PROMPT_MODEL", "env-prompt-model")
+    env_file, config_file = _write(
+        tmp_path, env=MINIMAL_ENV + "DREAM_PROMPT_MODEL=file-prompt-model\n"
+    )
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.prompt_model == "env-prompt-model"
+
+
+def test_docs_mention_prompt_model():
+    # Issue #2 step 1: the new setting is documented in .env.example and the
+    # README.
+    root = Path(__file__).resolve().parents[1]
+    assert "DREAM_PROMPT_MODEL" in (root / ".env.example").read_text(encoding="utf-8")
+    assert "DREAM_PROMPT_MODEL" in (root / "README.md").read_text(encoding="utf-8")

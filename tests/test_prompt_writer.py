@@ -27,6 +27,7 @@ def make_settings(tmp_path: Path, omlx_model: str = "test-model") -> Settings:
         "omlx_url": "http://127.0.0.1:1",
         "omlx_api_key": "",
         "omlx_model": omlx_model,
+        "prompt_model": "",
         "api_port": 1,
         "mflux_python": "/usr/bin/false",
         "model_path": "",
