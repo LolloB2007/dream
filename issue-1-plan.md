@@ -28,8 +28,8 @@ Tick an entry only after its commit lands **and** the full suite is green.
 - [x] Item 5: refusals and empty replies fail the job
 - [x] Final check: full suite, and every "Expected" in Part 1 proven by a test
 
-(Part 2 deliberately has no checkboxes yet — it is scheduled after the first
-real run.)
+(Part 2 is now being implemented — see the "Part 2 progress" checklist in its
+section below.)
 
 ---
 
@@ -418,6 +418,20 @@ fix belongs in the writer.
 Covered here so every reported problem is accounted for; not scheduled now.
 Same workflow applies when this phase starts: failing test first, fakes only,
 one commit per item.
+
+### Part 2 progress
+
+Tick an entry only after its commit lands **and** the full suite is green.
+
+- [x] Item 6: one unexpected error no longer stops the queue
+- [ ] Item 7: models to restore are not forgotten
+- [ ] Item 8: worker stderr is drained and surfaced
+- [ ] Item 9: deleting a generating job is refused (or cancels first)
+- [ ] Item 10: the API validates input and protects the docs routes
+- [ ] Item 11: a finished prompt does not need oMLX
+- [ ] Item 12: `dream start`/`stop` are robust
+- [ ] Item 13: `timeout_seconds` and `max_words` are honoured
+- [ ] Item 14: the `mcp` dependency floor is raised
 
 - **Item 6 — One unexpected error stops the queue for good.** `engine.py:297`
   `_process_loop` and `worker.py:214` `run`: an exception (e.g.
