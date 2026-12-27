@@ -329,3 +329,49 @@ def test_refusal_reply_fails_the_job(fake, client, worker, tmp_path):
     finally:
         engine.stop()
         engine.store.close()
+
+
+class _RecordingOmlx:
+    """Stand-in for OmlxClient that records the arguments of each chat call.
+
+    Used to check that the prompt writer forwards its configured settings
+    (issue #1 item 13) to the chat call instead of dropping them.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def chat(self, messages, model="", temperature=0.6, max_tokens=None, timeout=None):
+        self.calls.append(
+            {
+                "messages": messages,
+                "model": model,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "timeout": timeout,
+            }
+        )
+        return "a written prompt"
+
+
+def test_writer_passes_configured_timeout(tmp_path):
+    # Issue #1 item 13: prompt_writer.timeout_seconds must reach the chat
+    # call, not be loaded and ignored.
+    settings = make_settings(tmp_path)
+    settings.prompt_writer.timeout_seconds = 7.5
+    stub = _RecordingOmlx()
+    pw = PromptWriter(stub, settings)
+    pw.write("a harbour at dawn")
+    assert stub.calls[0]["timeout"] == 7.5
+
+
+def test_system_prompt_uses_configured_max_words(fake, client, tmp_path):
+    # Issue #1 item 13: prompt_writer.max_words must drive the length the
+    # system prompt asks for, not be loaded and ignored.
+    settings = make_settings(tmp_path)
+    settings.prompt_writer.max_words = 60
+    fake.chat_response = "a prompt"
+    pw = PromptWriter(client, settings)
+    pw.write("a harbour at dawn")
+    system = fake.chat_requests[0]["messages"][0]["content"]
+    assert "60" in system

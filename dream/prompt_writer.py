@@ -21,7 +21,7 @@ from dream.omlx import OmlxClient, OmlxError
 DEFAULT_WRITE_SYSTEM = (
     "You write prompts for a text-to-image model. Turn the user's "
     "plain-language description into ONE flowing English description of the "
-    "image — concrete and specific, up to about 150 words. Follow exactly what "
+    "image — concrete and specific, up to about {max_words} words. Follow exactly what "
     "they asked for; do not add people, objects or details they did not "
     "mention. This model can render lettering: if the user wants text inside "
     "the image, put it in quotation marks exactly as it should appear. Reply "
@@ -33,7 +33,7 @@ DEFAULT_EDIT_SYSTEM = (
     "You edit an existing text-to-image prompt. You are given the current "
     "prompt and an instruction. Produce a new prompt that applies the "
     "instruction while keeping everything else the same — ONE flowing English "
-    "description, concrete, up to about 150 words. Lettering stays in "
+    "description, concrete, up to about {max_words} words. Lettering stays in "
     "quotation marks exactly as it should appear. Do not add people or objects "
     "the user did not ask for. Reply with only the new prompt."
 )
@@ -69,7 +69,7 @@ class PromptWriter:
         if not description or not description.strip():
             raise ValueError("cannot write a prompt from an empty description")
         pw = self.settings.prompt_writer
-        system = pw.write_system_prompt or DEFAULT_WRITE_SYSTEM
+        system = pw.write_system_prompt or DEFAULT_WRITE_SYSTEM.format(max_words=pw.max_words)
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": description},
@@ -87,7 +87,7 @@ class PromptWriter:
         if not instruction or not instruction.strip():
             raise ValueError("cannot edit without an instruction")
         pw = self.settings.prompt_writer
-        system = pw.edit_system_prompt or DEFAULT_EDIT_SYSTEM
+        system = pw.edit_system_prompt or DEFAULT_EDIT_SYSTEM.format(max_words=pw.max_words)
         user = f"Current prompt:\n{base_prompt}\n\nInstruction: {instruction}"
         messages = [
             {"role": "system", "content": system},
@@ -101,6 +101,7 @@ class PromptWriter:
                 messages,
                 model=self.settings.omlx_model,
                 temperature=temperature,
+                timeout=self.settings.prompt_writer.timeout_seconds,
             )
         except OmlxError as exc:
             raise OmlxError(f"prompt writing failed: {exc}") from exc

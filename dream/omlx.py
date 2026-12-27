@@ -142,13 +142,20 @@ class OmlxClient:
         model: str = "",
         temperature: float = 0.6,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> str:
         payload: dict = {"messages": messages, "temperature": temperature}
         if model:
             payload["model"] = model
         if max_tokens:
             payload["max_tokens"] = max_tokens
-        data = self._json("POST", "/v1/chat/completions", json=payload)
+        request_kwargs: dict = {"json": payload}
+        if timeout is not None:
+            # Issue #1 item 13: per-request timeout. The client's fixed 60s
+            # default is too short when the first chat request has to load a
+            # large model, so the prompt writer passes its own timeout here.
+            request_kwargs["timeout"] = timeout
+        data = self._json("POST", "/v1/chat/completions", **request_kwargs)
         try:
             return data["choices"][0]["message"]["content"]  # type: ignore[index]
         except (KeyError, IndexError, TypeError) as exc:

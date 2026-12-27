@@ -112,3 +112,23 @@ def test_connection_failure_is_unreachable():
             c.loaded_model_ids()
     finally:
         c.close()
+
+
+def test_chat_forwards_timeout(monkeypatch):
+    # Issue #1 item 13: the chat request must use the caller's timeout, not
+    # the client's fixed 60s default. The timeout is forwarded to the request
+    # so a slow first chat (which may have to load a large model) is not cut
+    # short. _json is stubbed so no real server is contacted.
+    client = OmlxClient("http://127.0.0.1:1")
+    recorded = {}
+
+    def fake_json(method, path, **kwargs):
+        recorded.update(kwargs)
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    monkeypatch.setattr(client, "_json", fake_json)
+    try:
+        client.chat([{"role": "user", "content": "hi"}], timeout=42.0)
+    finally:
+        client.close()
+    assert recorded.get("timeout") == 42.0

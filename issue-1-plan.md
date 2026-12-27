@@ -430,7 +430,7 @@ Tick an entry only after its commit lands **and** the full suite is green.
 - [x] Item 10: the API validates input and protects the docs routes
 - [x] Item 11: a finished prompt does not need oMLX
 - [x] Item 12: `dream start`/`stop` are robust
-- [ ] Item 13: `timeout_seconds` and `max_words` are honoured
+- [x] Item 13: `timeout_seconds` and `max_words` are honoured
 - [ ] Item 14: the `mcp` dependency floor is raised
 
 - **Item 6 — One unexpected error stops the queue for good.** `engine.py:297`
