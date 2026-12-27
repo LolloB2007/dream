@@ -24,6 +24,7 @@ from dream.engine import (
     JobSavedError,
 )
 from dream.models import Job
+from dream.settings import SettingsError
 
 
 class SubmitRequest(BaseModel):
@@ -75,7 +76,18 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
         # never run, so this is the safe place to shut the engine down.
         engine.stop()
 
-    app = FastAPI(title="Dream", version="0.1.0", lifespan=lifespan)
+    # Issue #1 item 10: the docs routes answered without a token although the
+    # docs say every endpoint needs one. The swagger UI cannot present a
+    # bearer header from a browser, so /docs and /redoc are disabled; the
+    # OpenAPI schema is served below, behind the same bearer dependency.
+    app = FastAPI(
+        title="Dream",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
 
     async def require_auth(request: Request) -> None:
         # Refuse everything when no credential is configured, rather than
@@ -96,6 +108,12 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
 
     auth = [Depends(require_auth)]
 
+    @app.get("/openapi.json", dependencies=auth, include_in_schema=False)
+    def protected_openapi() -> dict:
+        # Issue #1 item 10: the schema stays available, but only to clients
+        # that present the bearer token like every other endpoint.
+        return app.openapi()
+
     @app.post("/jobs", status_code=202, dependencies=auth)
     def submit(req: SubmitRequest) -> dict:
         try:
@@ -108,7 +126,9 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
                 height=req.height,
                 negative_prompt=req.negative_prompt,
             )
-        except DreamError as exc:
+        except (DreamError, SettingsError) as exc:
+            # Issue #1 item 10: an unknown mode raised SettingsError, which
+            # is not a DreamError and surfaced as a 500. It is bad input.
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"job_id": job.id, "state": job.state.value}
 

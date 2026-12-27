@@ -187,3 +187,60 @@ def test_all_endpoints_require_auth(client):
     for method, path in probes:
         response = getattr(client, method)(path)
         assert response.status_code == 401, f"{method} {path} should require auth"
+
+
+def test_unknown_mode_is_400(client):
+    # Issue #1 item 10: an unknown mode raised SettingsError, which is not a
+    # DreamError, and surfaced as a 500. It is bad input: answer 400.
+    response = client.post(
+        "/jobs", json={"prompt": "a test prompt", "mode": "no-such-mode"}, headers=auth()
+    )
+    assert response.status_code == 400
+
+
+def test_out_of_range_seed_is_400(client):
+    # Issue #1 item 10: seed 2**70 overflowed SQLite at insert time (a 500)
+    # and negative seeds were accepted. Both are bad input: 400.
+    for seed in (2**70, -1):
+        response = client.post(
+            "/jobs", json={"prompt": "a test prompt", "seed": seed}, headers=auth()
+        )
+        assert response.status_code == 400, seed
+
+
+def test_out_of_range_size_is_400(client):
+    # Issue #1 item 10: absurd sizes were accepted silently.
+    for field, value in (("width", -5), ("height", 999999), ("width", 0)):
+        response = client.post(
+            "/jobs", json={"prompt": "a test prompt", field: value}, headers=auth()
+        )
+        assert response.status_code == 400, (field, value)
+
+
+def test_seed_and_size_at_the_bounds_are_accepted(client):
+    # The bounds must not reject legitimate values: the largest seed SQLite
+    # can store, and the smallest and largest sizes Dream accepts.
+    response = client.post(
+        "/jobs",
+        json={
+            "prompt": "a test prompt",
+            "seed": 2**63 - 1,
+            "width": 64,
+            "height": 4096,
+        },
+        headers=auth(),
+    )
+    assert response.status_code == 202
+
+
+def test_docs_routes_do_not_answer_without_a_token(client):
+    # Issue #1 item 10: /docs and /openapi.json answered without a token
+    # although the docs say every endpoint needs one. The swagger UI cannot
+    # present a bearer header from a browser, so /docs is disabled; the
+    # schema stays available to authenticated clients.
+    assert client.get("/docs").status_code == 404
+    assert client.get("/redoc").status_code == 404
+    assert client.get("/openapi.json").status_code == 401
+    response = client.get("/openapi.json", headers=auth())
+    assert response.status_code == 200
+    assert response.json()["info"]["title"] == "Dream"

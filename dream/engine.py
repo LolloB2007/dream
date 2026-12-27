@@ -58,6 +58,11 @@ from dream.worker import WorkerResult
 DEFAULT_WIDTH = 1024
 DEFAULT_HEIGHT = 1024
 
+# Issue #1 item 10: sensible bounds for image dimensions. Below 64 a picture
+# is not really an image; above 4096 the memory cost is not worth the risk.
+MIN_SIZE = 64
+MAX_SIZE = 4096
+
 # How often the processing thread polls oMLX and the worker. Kept small so the
 # memory tests run fast; the real service could raise it via settings later.
 POLL_INTERVAL = 0.05
@@ -1033,6 +1038,20 @@ class DreamEngine:
             raise DreamError(
                 "a job needs a finished prompt, a description, or an edit base"
             )
+        # Issue #1 item 10: bound the numeric inputs at the source so every
+        # interface gets a clean DreamError (the API maps it to 400) instead
+        # of a 500 or a silently nonsense image. A seed outside [0, 2**63)
+        # overflowed SQLite at insert time; negative or absurd sizes were
+        # accepted without complaint.
+        if seed is not None and not 0 <= seed < 2**63:
+            raise DreamError(
+                f"seed must be a non-negative integer below 2**63, got {seed}"
+            )
+        for name, value in (("width", width), ("height", height)):
+            if value is not None and not MIN_SIZE <= value <= MAX_SIZE:
+                raise DreamError(
+                    f"{name} must be between {MIN_SIZE} and {MAX_SIZE}, got {value}"
+                )
         if seed is None:
             seed = _random_seed()
         job = Job(
