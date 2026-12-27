@@ -247,3 +247,85 @@ def test_no_writer_means_description_jobs_fail(client, worker, tmp_path):
             engine.store.close()
     finally:
         fake.stop()
+
+
+# -- issue #1 item 5: refusals and empty replies ---------------------------
+
+
+def test_write_empty_reply_raises(fake, client, tmp_path):
+    # An empty/whitespace reply must raise, not return an empty prompt.
+    fake.chat_response = "   "
+    pw = PromptWriter(client, make_settings(tmp_path))
+    with pytest.raises(ValueError) as exc_info:
+        pw.write("a harbour at dawn")
+    assert "empty" in str(exc_info.value).lower()
+
+
+def test_write_refusal_raises(fake, client, tmp_path):
+    # A refusal reply must raise, not send the refusal to the image model.
+    fake.chat_response = "I can't write a prompt for that."
+    pw = PromptWriter(client, make_settings(tmp_path))
+    with pytest.raises(ValueError) as exc_info:
+        pw.write("a harbour at dawn")
+    assert "declined" in str(exc_info.value).lower()
+
+
+def test_write_curly_apostrophe_refusal_raises(fake, client, tmp_path):
+    # Models often emit the curly apostrophe (U+2019); it must still be
+    # detected as a refusal.
+    fake.chat_response = "I can\u2019t write a prompt for that."
+    pw = PromptWriter(client, make_settings(tmp_path))
+    with pytest.raises(ValueError):
+        pw.write("a harbour at dawn")
+
+
+def test_write_prompt_with_cant_midtext_is_not_a_refusal(fake, client, tmp_path):
+    # False-positive guard: a normal prompt that contains "can't" mid-text is
+    # returned unchanged.
+    prompt = "a determined dog who can't sit still, on a red mat"
+    fake.chat_response = prompt
+    pw = PromptWriter(client, make_settings(tmp_path))
+    assert pw.write("a dog on a mat") == prompt
+
+
+def test_write_prompt_with_leading_quoted_lettering_is_not_a_refusal(fake, client, tmp_path):
+    # False-positive guard: a prompt that starts with quoted lettering is
+    # returned unchanged. A prompt beginning with " must not match a refusal.
+    prompt = "\"I can\u2019t stop skiing\", a retro ski poster"
+    fake.chat_response = prompt
+    pw = PromptWriter(client, make_settings(tmp_path))
+    assert pw.write("a ski poster") == prompt
+
+
+def test_empty_reply_fails_the_job(fake, client, worker, tmp_path):
+    # Through the engine: an empty reply fails the job, not an empty image.
+    fake.set_loaded([])
+    fake.chat_response = "   "
+    engine = _make_engine(tmp_path, fake, client, worker)
+    try:
+        job = engine.submit(description="a harbour at dawn")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.FAILED) == JobState.FAILED
+        got = engine.get(job.id)
+        assert got is not None and "empty" in (got.error or "").lower()
+        assert worker.calls == []
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_refusal_reply_fails_the_job(fake, client, worker, tmp_path):
+    # Through the engine: a refusal fails the job; the refusal is not the prompt.
+    fake.set_loaded([])
+    fake.chat_response = "I can't write a prompt for that."
+    engine = _make_engine(tmp_path, fake, client, worker)
+    try:
+        job = engine.submit(description="a harbour at dawn")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.FAILED) == JobState.FAILED
+        got = engine.get(job.id)
+        assert got is not None and "declined" in (got.error or "").lower()
+        assert worker.calls == []
+    finally:
+        engine.stop()
+        engine.store.close()

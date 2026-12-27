@@ -39,6 +39,24 @@ DEFAULT_EDIT_SYSTEM = (
 )
 
 
+# Refusal openers: matched at the START of the reply only, never as a
+# substring anywhere (issue #1 item 5). Kept small and anchored so a normal
+# prompt that happens to contain "can't" mid-text is not rejected; a prompt
+# beginning with a quote character (lettering) matches none of them.
+_REFUSAL_OPENERS = (
+    "i can't",
+    "i cannot",
+    "i'm sorry",
+    "sorry",
+    "unfortunately",
+    "as an ai",
+    "i am unable",
+    "i'm unable",
+    "i'm not able to",
+    "i won't",
+)
+
+
 class PromptWriter:
     """Writes and edits image prompts via the local LLM."""
 
@@ -86,4 +104,14 @@ class PromptWriter:
             )
         except OmlxError as exc:
             raise OmlxError(f"prompt writing failed: {exc}") from exc
-        return reply.strip()
+        text = reply.strip()
+        if not text:
+            # Issue #1 item 5: an empty reply must fail the job, not produce an
+            # image from an empty prompt.
+            raise ValueError("the model returned an empty reply")
+        # Normalize curly apostrophes (models often emit U+2019) and lowercase
+        # so the refusal check matches both forms (issue #1 item 5).
+        normalized = text.replace("\u2019", "'").lower()
+        if normalized.startswith(_REFUSAL_OPENERS):
+            raise ValueError("the model declined to write a prompt")
+        return text
