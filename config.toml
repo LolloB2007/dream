@@ -40,6 +40,10 @@ max_wait_seconds = 120
 temperature = 0.6
 max_words = 150
 timeout_seconds = 120
+# One round of 3-5 preference questions before writing a prompt from a
+# description. Forced on by default; set to false to skip the question round.
+ask_questions = true
 # Optional overrides for the system prompts (code has good defaults).
 # write_system_prompt = "..."
 # edit_system_prompt = "..."
+# ask_system_prompt = "..."

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 class JobState(str, enum.Enum):
@@ -11,10 +11,15 @@ class JobState(str, enum.Enum):
 
     ``queued`` -> (``writing_prompt`` | straight to) ``unloading`` ->
     ``generating`` -> ``done`` | ``failed`` | ``cancelled``.
+
+    A description job with the question round on branches out of
+    ``writing_prompt`` into ``waiting_input`` (it asked the user preference
+    questions and is parked), and returns to ``queued`` once answered.
     """
 
     QUEUED = "queued"
     WRITING_PROMPT = "writing_prompt"
+    WAITING_INPUT = "waiting_input"
     UNLOADING = "unloading"
     GENERATING = "generating"
     DONE = "done"
@@ -88,3 +93,10 @@ class Job:
     # Test-only hint describing how the fake worker should behave. Empty in
     # production. Never sent to the real worker.
     simulate: str = ""
+    # One-round preference questions (questions-feature-plan.md). The ask round
+    # fills ``questions`` and sets ``questions_asked``; ``answer`` fills
+    # ``answers``. ``questions_asked`` is the strict one-round gate: it is set
+    # on every ask attempt, whether or not it produced questions.
+    questions: list[str] = field(default_factory=list)
+    answers: list[str] = field(default_factory=list)
+    questions_asked: bool = False

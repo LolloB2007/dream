@@ -10,6 +10,7 @@ to the output directory. ``cleanup_drafts`` prunes expired unsaved drafts.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -44,7 +45,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     kind            TEXT NOT NULL DEFAULT 'image',
     factor          INTEGER NOT NULL DEFAULT 0,
     started_at      REAL NOT NULL DEFAULT 0.0,
-    peak_memory_gb  REAL NOT NULL DEFAULT 0.0
+    peak_memory_gb  REAL NOT NULL DEFAULT 0.0,
+    questions       TEXT NOT NULL DEFAULT '',
+    answers         TEXT NOT NULL DEFAULT '',
+    questions_asked INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC);
 """
@@ -57,6 +61,9 @@ _ADDED_COLUMNS = {
     "factor": "INTEGER NOT NULL DEFAULT 0",
     "started_at": "REAL NOT NULL DEFAULT 0.0",
     "peak_memory_gb": "REAL NOT NULL DEFAULT 0.0",
+    "questions": "TEXT NOT NULL DEFAULT ''",
+    "answers": "TEXT NOT NULL DEFAULT ''",
+    "questions_asked": "INTEGER NOT NULL DEFAULT 0",
 }
 
 # Column order used for INSERT/UPDATE and for row -> Job mapping.
@@ -87,7 +94,27 @@ _COLUMNS = (
     "factor",
     "started_at",
     "peak_memory_gb",
+    "questions",
+    "answers",
+    "questions_asked",
 )
+
+
+def _decode_list(value) -> list[str]:
+    """A JSON-array column to a list of strings; corrupt or empty to [].
+
+    A legacy or hand-edited row must never crash the store, so a value that is
+    not a JSON array of strings decodes to an empty list.
+    """
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed]
 
 
 def _row_to_job(row: sqlite3.Row) -> Job:
@@ -118,6 +145,9 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         factor=row["factor"],
         started_at=row["started_at"],
         peak_memory_gb=row["peak_memory_gb"],
+        questions=_decode_list(row["questions"]),
+        answers=_decode_list(row["answers"]),
+        questions_asked=bool(row["questions_asked"]),
     )
 
 
@@ -276,7 +306,9 @@ class JobStore:
                 value = value.value if isinstance(value, JobState) else value
             elif col == "kind":
                 value = JobKind(value).value
-            elif col in ("saved", "content_checked"):
+            elif col in ("saved", "content_checked", "questions_asked"):
                 value = 1 if value else 0
+            elif col in ("questions", "answers"):
+                value = json.dumps(value)
             out.append(value)
         return tuple(out)

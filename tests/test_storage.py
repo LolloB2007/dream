@@ -142,3 +142,81 @@ def test_state_enum_round_trip(store: JobStore) -> None:
         got = store.get(f"s-{state.value}")
         assert got is not None
         assert got.state is state
+
+
+def test_questions_answers_round_trip(store: JobStore) -> None:
+    store.insert(make_job(
+        "q",
+        questions=["style?", "mood?"],
+        answers=["watercolor", "gloomy"],
+        questions_asked=True,
+    ))
+    got = store.get("q")
+    assert got is not None
+    assert got.questions == ["style?", "mood?"]
+    assert got.answers == ["watercolor", "gloomy"]
+    assert got.questions_asked is True
+
+
+def test_question_fields_default_empty(store: JobStore) -> None:
+    store.insert(make_job("e"))
+    got = store.get("e")
+    assert got is not None
+    assert got.questions == []
+    assert got.answers == []
+    assert got.questions_asked is False
+
+
+def test_decode_list() -> None:
+    from dream.storage import _decode_list
+    assert _decode_list("") == []
+    assert _decode_list(None) == []
+    assert _decode_list('["a", "b"]') == ["a", "b"]
+    assert _decode_list("not json") == []          # corrupt -> []
+    assert _decode_list('{"a": 1}') == []           # not a list -> []
+    assert _decode_list("[1, 2]") == ["1", "2"]     # coerced to strings
+
+
+def test_legacy_database_gains_question_columns(tmp_path: Path) -> None:
+    import sqlite3
+    db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db))
+    # The schema as it existed before the question columns were added.
+    conn.execute(
+        "CREATE TABLE jobs ("
+        "id TEXT PRIMARY KEY, created_at REAL NOT NULL, updated_at REAL NOT NULL,"
+        " state TEXT NOT NULL, mode TEXT NOT NULL,"
+        " prompt TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',"
+        " edit_base_prompt TEXT NOT NULL DEFAULT '',"
+        " edit_instruction TEXT NOT NULL DEFAULT '',"
+        " negative_prompt TEXT NOT NULL DEFAULT '',"
+        " seed INTEGER NOT NULL DEFAULT 0, width INTEGER NOT NULL DEFAULT 0,"
+        " height INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0,"
+        " path TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',"
+        " source_job_id TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0,"
+        " total_steps INTEGER NOT NULL DEFAULT 0, eta_seconds REAL NOT NULL DEFAULT 0.0,"
+        " simulate TEXT NOT NULL DEFAULT '', content_checked INTEGER NOT NULL DEFAULT 0,"
+        " kind TEXT NOT NULL DEFAULT 'image', factor INTEGER NOT NULL DEFAULT 0,"
+        " started_at REAL NOT NULL DEFAULT 0.0, peak_memory_gb REAL NOT NULL DEFAULT 0.0)"
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, created_at, updated_at, state, mode)"
+        " VALUES ('old', 1.0, 1.0, 'queued', 'draft')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = JobStore(db)  # opens the legacy db and ALTERs in the new columns
+    try:
+        got = store.get("old")
+        assert got is not None
+        assert got.questions == []
+        assert got.answers == []
+        assert got.questions_asked is False
+        # The job is fully writable through the migrated schema.
+        got.questions = ["palette?"]
+        got.questions_asked = True
+        assert store.update_if_active(got)
+        assert store.get("old").questions == ["palette?"]
+    finally:
+        store.close()

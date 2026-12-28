@@ -44,6 +44,8 @@ class PromptWriterSettings:
     timeout_seconds: float = 120.0
     write_system_prompt: str | None = None
     edit_system_prompt: str | None = None
+    ask_questions: bool = True
+    ask_system_prompt: str | None = None
 
 
 @dataclass
@@ -207,6 +209,8 @@ def load_settings(
         timeout_seconds=float(pw_raw.get("timeout_seconds", 120.0)),
         write_system_prompt=pw_raw.get("write_system_prompt"),
         edit_system_prompt=pw_raw.get("edit_system_prompt"),
+        ask_questions=bool(pw_raw.get("ask_questions", True)),
+        ask_system_prompt=pw_raw.get("ask_system_prompt"),
     )
 
     state_dir = Path(env.get("DREAM_STATE_DIR") or "~/.dream").expanduser()

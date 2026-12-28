@@ -216,3 +216,22 @@ def test_docs_mention_prompt_model():
     root = Path(__file__).resolve().parents[1]
     assert "DREAM_PROMPT_MODEL" in (root / ".env.example").read_text(encoding="utf-8")
     assert "DREAM_PROMPT_MODEL" in (root / "README.md").read_text(encoding="utf-8")
+
+
+def test_ask_questions_defaults_and_overrides(tmp_path):
+    # Default: ask_questions is True even when config.toml does not mention it.
+    env_file, config_file = _write(tmp_path)
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.prompt_writer.ask_questions is True
+    assert s.prompt_writer.ask_system_prompt is None
+
+    # Explicitly off, with a custom ask system prompt.
+    config = MINIMAL_CONFIG.replace(
+        "timeout_seconds = 120",
+        "timeout_seconds = 120\nask_questions = false\n"
+        "ask_system_prompt = \"ask me things\"",
+    )
+    env_file, config_file = _write(tmp_path, config=config)
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.prompt_writer.ask_questions is False
+    assert s.prompt_writer.ask_system_prompt == "ask me things"
