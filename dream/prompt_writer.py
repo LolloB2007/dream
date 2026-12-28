@@ -22,6 +22,10 @@ from dream.omlx import OmlxClient, OmlxError
 # Room for the model's thinking and its answer.
 MAX_TOKENS = 4096
 
+# One round of preference questions: the ask round produces between these.
+MIN_QUESTIONS = 3
+MAX_QUESTIONS = 5
+
 # The default system prompts. Both can be overridden in config.toml
 # ([prompt_writer] write_system_prompt / edit_system_prompt).
 DEFAULT_WRITE_SYSTEM = (
@@ -47,6 +51,20 @@ DEFAULT_EDIT_SYSTEM = (
     "only the new prompt."
 )
 
+# The question-round system prompt. Overridable via
+# [prompt_writer] ask_system_prompt in config.toml.
+DEFAULT_ASK_SYSTEM = (
+    "You are preparing to write a prompt for a text-to-image model. The user "
+    "gave you a description. Before writing the prompt, ask "
+    "{min_questions} to {max_questions} short questions about the user's "
+    "preferences — only about things the description leaves open that would "
+    "materially change the image: style or medium, mood, palette, lighting, "
+    "composition, level of detail, era, or anything else that matters. Ask "
+    "nothing about what the description already settles. Reply with ONLY the "
+    "numbered questions, one per line, like '1. <question>'. No preamble, no "
+    "explanations, no follow-up questions."
+)
+
 
 # Refusal openers: matched at the START of the reply only, never as a
 # substring anywhere (issue #1 item 5). Kept small and anchored so a normal
@@ -70,11 +88,50 @@ _REFUSAL_OPENERS = (
 # left out: they cannot be told apart from apostrophes.
 _QUOTED = re.compile(r'"([^"\n]+)"|\u201c([^\u201d\n]+)\u201d|\u00ab([^\u00bb\n]+)\u00bb')
 
+# A leading enumerator on a question line: "1.", "1)", "1:", "-", "*", bullet.
+_QUESTION_ENUM = re.compile(r"^\s*(?:\d+[\.):]|[-*•])\s*")
+
 
 def quoted_texts(text: str) -> list[str]:
     """The texts a user put in double quotation marks, in order."""
     found = ("".join(groups).strip() for groups in _QUOTED.findall(text))
     return [t for t in dict.fromkeys(found) if t]
+
+
+def _parse_questions(text: str) -> list[str]:
+    """Numbered lines to a list of questions, clamped to MAX_QUESTIONS.
+
+    Strips a leading enumerator ("1.", "1)", "-", "*") from each non-empty
+    line. Returns at most MAX_QUESTIONS questions; the caller decides what to
+    do when there are fewer than MIN_QUESTIONS.
+    """
+    questions = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        question = _QUESTION_ENUM.sub("", line).strip()
+        if question:
+            questions.append(question)
+    return questions[:MAX_QUESTIONS]
+
+
+def _answers_block(questions, answers) -> str:
+    """Format the user's answers to the question round for the write prompt.
+
+    Questions and answers are paired by index; an answer with no question is
+    listed on its own.
+    """
+    questions = questions or []
+    lines = ["The user answered your preference questions:"]
+    for i, answer in enumerate(answers):
+        if i < len(questions):
+            lines.append(f"{i + 1}. {questions[i]}")
+            lines.append(f"   Answer: {answer}")
+        else:
+            lines.append(f"   Answer: {answer}")
+    lines.append("Weave these preferences into the prompt.")
+    return "\n".join(lines)
 
 
 class PromptWriter:
@@ -84,17 +141,63 @@ class PromptWriter:
         self.omlx = omlx
         self.settings = settings
 
-    def write(self, description: str) -> str:
-        """Write an image prompt from a plain-language description."""
+    def write(self, description: str, questions=None, answers=None) -> str:
+        """Write an image prompt from a plain-language description.
+
+        When ``answers`` are given (the user answered the question round), they
+        are woven into the prompt as the user's preferences.
+        """
         if not description or not description.strip():
             raise ValueError("cannot write a prompt from an empty description")
         pw = self.settings.prompt_writer
         system = pw.write_system_prompt or DEFAULT_WRITE_SYSTEM.format(max_words=pw.max_words)
+        user_content = description
+        if answers:
+            user_content = description + "\n\n" + _answers_block(questions, answers)
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user_content},
+        ]
+        return self._chat_keeping(messages, pw.temperature, quoted_texts(description))
+
+    def ask(self, description: str) -> list[str]:
+        """Ask one round of preference questions; [] on any failure.
+
+        Fail-open by design: a broken question round must never brick image
+        generation, so every error and every unparseable answer returns [].
+        """
+        if not description or not description.strip():
+            return []
+        pw = self.settings.prompt_writer
+        system = pw.ask_system_prompt or DEFAULT_ASK_SYSTEM.format(
+            min_questions=MIN_QUESTIONS, max_questions=MAX_QUESTIONS
+        )
         messages = [
             {"role": "system", "content": system},
             {"role": "user", "content": description},
         ]
-        return self._chat_keeping(messages, pw.temperature, quoted_texts(description))
+        try:
+            reply = self._chat(messages, pw.temperature)
+        except Exception:  # noqa: BLE001 - fail-open
+            return []
+        questions = _parse_questions(reply)
+        if len(questions) >= MIN_QUESTIONS:
+            return questions
+        # One retry with a corrective turn, then fail open.
+        retry = messages + [
+            {"role": "assistant", "content": reply},
+            {"role": "user", "content": (
+                f"That was {len(questions)} question(s); ask between "
+                f"{MIN_QUESTIONS} and {MAX_QUESTIONS}. Reply with only the "
+                "numbered questions."
+            )},
+        ]
+        try:
+            reply = self._chat(retry, pw.temperature)
+        except Exception:  # noqa: BLE001 - fail-open
+            return []
+        questions = _parse_questions(reply)
+        return questions if len(questions) >= MIN_QUESTIONS else []
 
     def edit(self, base_prompt: str, instruction: str) -> str:
         """Edit an existing prompt given an instruction (the "Change" feature).

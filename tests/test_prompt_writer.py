@@ -418,3 +418,79 @@ def test_an_edit_may_replace_old_lettering(fake, client, tmp_path):
     fake.chat_replies = ['a shop with the sign "CLOSED"']
     new = _writer(client, tmp_path).edit('a shop, sign "OPEN"', 'change "OPEN" to "CLOSED"')
     assert "CLOSED" in new and len(fake.chat_requests) == 1
+
+
+# -- the question round (ask) ----------------------------------------------
+
+
+def test_parse_questions_strips_enumerators():
+    from dream.prompt_writer import _parse_questions
+    text = "1. What style?\n2) What mood?\n- What palette?\n\n3: How much detail?"
+    assert _parse_questions(text) == [
+        "What style?", "What mood?", "What palette?", "How much detail?",
+    ]
+
+
+def test_parse_questions_clamps_to_max():
+    from dream.prompt_writer import MAX_QUESTIONS, _parse_questions
+    text = "\n".join(f"{i}. question {i}" for i in range(1, 9))  # eight
+    assert len(_parse_questions(text)) == MAX_QUESTIONS
+
+
+def test_ask_returns_parsed_questions(fake, client, tmp_path):
+    fake.chat_response = "1. What style?\n2. What mood?\n3. What palette?"
+    pw = _writer(client, tmp_path)
+    assert pw.ask("a harbour at dawn") == [
+        "What style?", "What mood?", "What palette?",
+    ]
+    # The ask system prompt was used and names the count range.
+    system = fake.chat_requests[0]["messages"][0]["content"]
+    assert "3 to 5" in system
+
+
+def test_ask_retries_once_when_too_few(fake, client, tmp_path):
+    fake.chat_replies = [
+        "1. What style?\n2. What mood?",  # two, below the minimum -> retry
+        "1. What style?\n2. What mood?\n3. What palette?",
+    ]
+    pw = _writer(client, tmp_path)
+    assert len(pw.ask("a harbour")) == 3
+    assert len(fake.chat_requests) == 2
+
+
+def test_ask_fails_open_when_still_too_few(fake, client, tmp_path):
+    fake.chat_response = "1. What style?\n2. What mood?"  # two, both times
+    pw = _writer(client, tmp_path)
+    assert pw.ask("a harbour") == []
+    assert len(fake.chat_requests) == 2  # one attempt + one retry
+
+
+def test_ask_fails_open_on_transport_error(tmp_path):
+    dead = OmlxClient("http://127.0.0.1:1")
+    pw = PromptWriter(dead, make_settings(tmp_path))
+    assert pw.ask("a harbour") == []  # fail-open, never raises
+    dead.close()
+
+
+def test_ask_empty_description_makes_no_call(fake, client, tmp_path):
+    pw = _writer(client, tmp_path)
+    assert pw.ask("   ") == []
+    assert fake.chat_requests == []
+
+
+def test_write_with_answers_includes_the_block(fake, client, tmp_path):
+    fake.chat_response = "a watercolor harbour"
+    pw = _writer(client, tmp_path)
+    pw.write("a harbour", questions=["What style?"], answers=["watercolor"])
+    user = fake.chat_requests[0]["messages"][1]["content"]
+    assert "a harbour" in user
+    assert "What style?" in user
+    assert "watercolor" in user
+    assert "preference questions" in user
+
+
+def test_write_without_answers_is_just_the_description(fake, client, tmp_path):
+    fake.chat_response = "a harbour"
+    pw = _writer(client, tmp_path)
+    pw.write("a harbour")
+    assert fake.chat_requests[0]["messages"][1]["content"] == "a harbour"
