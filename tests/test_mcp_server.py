@@ -104,7 +104,7 @@ def api_server(tmp_path):
     engine.store.close()
 
 
-def test_the_seven_tools_are_registered(api_server):
+def test_the_eight_tools_are_registered(api_server):
     url, settings, engine = api_server
     client = ApiClient(url, settings.api_token)
     tools = asyncio.run(create_server(client).list_tools())
@@ -113,6 +113,7 @@ def test_the_seven_tools_are_registered(api_server):
         "get_job",
         "list_jobs",
         "cancel_job",
+        "answer_job",
         "save_image",
         "change_image",
         "upscale_image",
@@ -187,3 +188,46 @@ def test_generate_image_returns_within_a_second_while_an_image_runs(tmp_path):
         engine.cancel(hang.id)
         engine.stop()
         engine.store.close()
+
+
+# -- the question round: answer_job tool (questions-feature-plan §8.2) -------
+
+
+def _park(engine) -> str:
+    """Submit a description job and park it in waiting_input with questions.
+
+    The ask round needs a prompt writer and oMLX; these tests set the parked
+    state directly through the store so the answer_job tool can be tested in
+    isolation (the engine has no processing thread).
+    """
+    job = engine.submit(description="a fox in the snow")
+    stored = engine.store.get(job.id)
+    stored.state = JobState.WAITING_INPUT
+    stored.questions = ["Style?", "Mood?", "Palette?"]
+    stored.questions_asked = True
+    engine.store.update_if_active(stored)
+    return job.id
+
+
+def test_answer_job_tool(api_server):
+    url, settings, engine = api_server
+    client = ApiClient(url, settings.api_token)
+    server = create_server(client)
+    job_id = _park(engine)
+    result = _payload(asyncio.run(server.call_tool(
+        "answer_job", {"job_id": job_id, "answers": ["watercolor", "calm", "cool tones"]}
+    )))
+    assert result["state"] == "queued"
+    assert result["answers"] == ["watercolor", "calm", "cool tones"]
+    got = engine.get(job_id)
+    assert got.answers == ["watercolor", "calm", "cool tones"]
+
+
+def test_answer_job_error_is_structured(api_server):
+    url, settings, engine = api_server
+    client = ApiClient(url, settings.api_token)
+    server = create_server(client)
+    # A job that is not waiting: the API answers 409 and _call structures it.
+    job_id = _payload(asyncio.run(server.call_tool("generate_image", {"prompt": "x"})))['job_id']
+    result = _payload(asyncio.run(server.call_tool("answer_job", {"job_id": job_id, "answers": ["a"]})))
+    assert result and "error" in result

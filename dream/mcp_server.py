@@ -23,7 +23,9 @@ GENERATE_DESCRIPTION = (
     "the image is made in the background. IMPORTANT: end your turn right away "
     "and check the job later with get_job — your own model is about to be "
     "unloaded to free memory for the image. Provide either a finished prompt "
-    "(preferred) or a plain-language description."
+    "(preferred) or a plain-language description. A description job may come "
+    "back waiting_input with preference questions to ask the user before the "
+    "image is made; answer them with answer_job."
 )
 
 
@@ -49,7 +51,9 @@ def create_server(client: ApiClient) -> MCPServer:
         instructions=(
             "Dream generates images with MFlux on this Mac. Submit a job with "
             "generate_image and check it later with get_job; never wait for the "
-            "image in the same turn."
+            "image in the same turn. A description job may pause waiting_input "
+            "with preference questions; ask the user and answer them with "
+            "answer_job."
         ),
     )
 
@@ -61,7 +65,11 @@ def create_server(client: ApiClient) -> MCPServer:
             return _call(client.submit, description=description)
         return {"error": "provide either prompt or description"}
 
-    @server.tool(name="get_job", description="Get the status of a job. A finished job includes the file path.")
+    @server.tool(name="get_job", description=(
+        "Get the status of a job. A finished job includes the file path. A "
+        "description job may be waiting_input with a questions list; ask the "
+        "user those questions and then call answer_job."
+    ))
     def get_job(job_id: str) -> dict:
         return _call(client.get, job_id)
 
@@ -72,6 +80,16 @@ def create_server(client: ApiClient) -> MCPServer:
     @server.tool(name="cancel_job", description="Cancel a queued or generating job.")
     def cancel_job(job_id: str) -> dict:
         return _call(client.cancel, job_id)
+
+    @server.tool(
+        name="answer_job",
+        description=(
+            "Answer the preference questions a waiting job asked. Pass one "
+            "answer per question, in order. An empty list skips."
+        ),
+    )
+    def answer_job(job_id: str, answers: list[str]) -> dict:
+        return _call(client.answer, job_id, answers)
 
     @server.tool(
         name="save_image",
