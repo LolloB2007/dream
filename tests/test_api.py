@@ -244,3 +244,69 @@ def test_docs_routes_do_not_answer_without_a_token(client):
     response = client.get("/openapi.json", headers=auth())
     assert response.status_code == 200
     assert response.json()["info"]["title"] == "Dream"
+
+
+# -- the question round: POST /jobs/{id}/answers (questions-feature-plan §7) --
+
+
+def _park(client, engine) -> str:
+    """Submit a description job and park it in waiting_input with questions.
+
+    The ask round needs a prompt writer and oMLX; these tests set the parked
+    state directly through the store so the answer endpoint can be tested in
+    isolation (the engine fixture has no processing thread).
+    """
+    job_id = client.post(
+        "/jobs", json={"description": "a fox in the snow"}, headers=auth()
+    ).json()["job_id"]
+    job = engine.store.get(job_id)
+    job.state = JobState.WAITING_INPUT
+    job.questions = ["Style?", "Mood?", "Palette?"]
+    job.questions_asked = True
+    engine.store.update_if_active(job)
+    return job_id
+
+
+def test_answer_a_parked_job(client, engine):
+    job_id = _park(client, engine)
+    response = client.post(
+        f"/jobs/{job_id}/answers",
+        json={"answers": ["watercolor", "calm", "cool tones"]},
+        headers=auth(),
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state"] == "queued"
+    assert body["answers"] == ["watercolor", "calm", "cool tones"]
+    assert body["questions"] == ["Style?", "Mood?", "Palette?"]
+    assert body["questions_asked"] is True
+
+
+def test_answer_skip_is_an_empty_list(client, engine):
+    # An empty answers list is the skip path: the job proceeds (queued).
+    job_id = _park(client, engine)
+    response = client.post(f"/jobs/{job_id}/answers", json={"answers": []}, headers=auth())
+    assert response.status_code == 200
+    assert response.json()["state"] == "queued"
+    assert response.json()["answers"] == []
+
+
+def test_answer_missing_job_is_404(client):
+    response = client.post("/jobs/nope/answers", json={"answers": ["a"]}, headers=auth())
+    assert response.status_code == 404
+
+
+def test_answer_a_job_not_waiting_is_409(client):
+    # The job exists but is queued, not waiting for answers: a state conflict.
+    job_id = client.post("/jobs", json={"prompt": "a test prompt"}, headers=auth()).json()["job_id"]
+    response = client.post(f"/jobs/{job_id}/answers", json={"answers": ["a"]}, headers=auth())
+    assert response.status_code == 409
+
+
+def test_job_dict_carries_the_question_fields(client, engine):
+    # GET /jobs/{id} exposes the questions so a client can ask the user.
+    job_id = _park(client, engine)
+    body = client.get(f"/jobs/{job_id}", headers=auth()).json()
+    assert body["questions"] == ["Style?", "Mood?", "Palette?"]
+    assert body["answers"] == []
+    assert body["questions_asked"] is True

@@ -45,6 +45,10 @@ class UpscaleRequest(BaseModel):
     factor: int = 2
 
 
+class AnswerRequest(BaseModel):
+    answers: list[str] = []
+
+
 def _job_to_dict(job: Job) -> dict:
     """Serialise a job. Never includes the API token or the oMLX key."""
     return {
@@ -67,6 +71,9 @@ def _job_to_dict(job: Job) -> dict:
         "factor": job.factor,
         "started_at": job.started_at,
         "peak_memory_gb": job.peak_memory_gb,
+        "questions": job.questions,
+        "answers": job.answers,
+        "questions_asked": job.questions_asked,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -157,6 +164,18 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
         if not cancelled:
             raise HTTPException(status_code=409, detail="job is not cancellable")
         return {"job_id": job_id, "cancelled": True}
+
+    @app.post("/jobs/{job_id}/answers", dependencies=auth)
+    def answer_job(job_id: str, req: AnswerRequest) -> dict:
+        try:
+            job = engine.answer(job_id, req.answers)
+        except JobNotFound as exc:
+            raise HTTPException(status_code=404, detail="job not found") from exc
+        except DreamError as exc:
+            # Not waiting for answers, or became terminal in the meantime: a
+            # state conflict, mirroring how cancel answers 409.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _job_to_dict(job)
 
     @app.post("/jobs/{job_id}/save", dependencies=auth)
     def save_job(job_id: str) -> dict:
