@@ -152,6 +152,9 @@ class ApiClient:
     def cancel(self, job_id: str) -> dict:
         return self._request("POST", f"/jobs/{job_id}/cancel")
 
+    def answer(self, job_id: str, answers: list[str]) -> dict:
+        return self._request("POST", f"/jobs/{job_id}/answers", json={"answers": answers})
+
     def save(self, job_id: str) -> dict:
         return self._request("POST", f"/jobs/{job_id}/save")
 
@@ -345,6 +348,7 @@ def _progress(job: dict) -> str:
 
 def cmd_watch(args) -> int:
     client = _client(args)
+    prompted = False
     while True:
         job = client.get(args.job_id)
         state = job["state"]
@@ -352,6 +356,24 @@ def cmd_watch(args) -> int:
             detail = job.get("path") or job.get("error") or ""
             print(f"{state}: {detail}")
             return 0 if state == "done" else 1
+        if state == "waiting_input":
+            # The question round: show the questions once, then either prompt
+            # inline (TTY) or tell the user how to answer and keep polling --
+            # the job stays parked until it is answered or cancelled anywhere.
+            if not prompted:
+                questions = job.get("questions", [])
+                print("waiting for your answers:")
+                for i, q in enumerate(questions, 1):
+                    print(f"  {i}. {q}")
+                prompted = True
+                if sys.stdin.isatty():
+                    client.answer(args.job_id, [input("> ") for _ in questions])
+                    print("answered")
+                else:
+                    print(f"answer with: dream answer {args.job_id} "
+                          f"(or --skip to proceed without)")
+            time.sleep(args.interval)
+            continue
         print(f"{state}  {_progress(job)}".rstrip(), flush=True)
         time.sleep(args.interval)
 
@@ -387,6 +409,27 @@ def cmd_cancel(args) -> int:
     client = _client(args)
     client.cancel(args.job_id)
     print("cancelled")
+    return 0
+
+
+def cmd_answer(args) -> int:
+    client = _client(args)
+    if args.answers:
+        answers = args.answers
+    elif args.skip:
+        answers = []
+    elif sys.stdin.isatty():
+        job = client.get(args.job_id)
+        if job.get("state") != "waiting_input":
+            print(f"job is {job.get('state')}, not waiting for answers", file=sys.stderr)
+            return 1
+        questions = job.get("questions", [])
+        answers = [input("> ") for _ in questions]
+    else:
+        print("give one answer per question, or --skip to proceed without", file=sys.stderr)
+        return 2
+    client.answer(args.job_id, answers)
+    print("answered")
     return 0
 
 
@@ -428,6 +471,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("cancel", help="cancel a queued or generating job")
     p.add_argument("job_id")
 
+    p = sub.add_parser("answer", help="answer the preference questions a waiting job asked")
+    p.add_argument("job_id")
+    p.add_argument("answers", nargs="*", help="one answer per question, in order")
+    p.add_argument("--skip", action="store_true", help="proceed without answers")
+
     return parser
 
 
@@ -444,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         "save": cmd_save,
         "upscale": cmd_upscale,
         "cancel": cmd_cancel,
+        "answer": cmd_answer,
     }
     try:
         return handlers[args.command](args)

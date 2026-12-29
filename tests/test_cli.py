@@ -21,6 +21,7 @@ import uvicorn
 from dream.api import create_app
 from dream.cli import ApiClient, ApiError, build_parser, main
 from dream.engine import DreamEngine
+from dream.models import JobState
 from dream.settings import Settings
 from conftest import build_settings
 
@@ -356,3 +357,119 @@ def test_cmd_start_terminates_a_service_that_never_comes_up(
     assert rc == 1
     assert fake.terminated  # terminated, not orphaned
     assert not (state / "dream.pid").exists()  # no pid file for a failed start
+
+
+# -- the question round: dream answer (questions-feature-plan §8.1) ----------
+
+
+def _park(engine) -> str:
+    """Submit a description job and park it in waiting_input with questions.
+
+    The ask round needs a prompt writer and oMLX; these tests set the parked
+    state directly through the store so the answer command can be tested in
+    isolation (the engine has no processing thread).
+    """
+    job = engine.submit(description="a fox in the snow")
+    stored = engine.store.get(job.id)
+    stored.state = JobState.WAITING_INPUT
+    stored.questions = ["Style?", "Mood?", "Palette?"]
+    stored.questions_asked = True
+    engine.store.update_if_active(stored)
+    return job.id
+
+
+def test_parser_answer():
+    args = build_parser().parse_args(["answer", "abc123", "watercolor", "calm"])
+    assert args.command == "answer"
+    assert args.job_id == "abc123"
+    assert args.answers == ["watercolor", "calm"]
+    assert args.skip is False
+
+    skip = build_parser().parse_args(["answer", "abc123", "--skip"])
+    assert skip.skip is True
+    assert skip.answers == []
+
+
+def test_cli_answer_with_arguments(api_server, monkeypatch, capsys):
+    url, settings, engine = api_server
+    monkeypatch.setenv("DREAM_API_URL", url)
+    monkeypatch.setenv("DREAM_API_TOKEN", settings.api_token)
+    job_id = _park(engine)
+    assert main(["answer", job_id, "watercolor", "calm", "cool tones"]) == 0
+    got = engine.get(job_id)
+    assert got.answers == ["watercolor", "calm", "cool tones"]
+    assert got.state is JobState.QUEUED
+
+
+def test_cli_answer_skip(api_server, monkeypatch, capsys):
+    url, settings, engine = api_server
+    monkeypatch.setenv("DREAM_API_URL", url)
+    monkeypatch.setenv("DREAM_API_TOKEN", settings.api_token)
+    job_id = _park(engine)
+    assert main(["answer", job_id, "--skip"]) == 0
+    got = engine.get(job_id)
+    assert got.answers == []
+    assert got.state is JobState.QUEUED
+
+
+def test_cli_answer_tty_prompt(api_server, monkeypatch, capsys):
+    url, settings, engine = api_server
+    monkeypatch.setenv("DREAM_API_URL", url)
+    monkeypatch.setenv("DREAM_API_TOKEN", settings.api_token)
+    job_id = _park(engine)
+    # Simulate a TTY: isatty() is True and input() returns the answers.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    replies = iter(["watercolor", "calm", "cool tones"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(replies))
+    assert main(["answer", job_id]) == 0
+    got = engine.get(job_id)
+    assert got.answers == ["watercolor", "calm", "cool tones"]
+    assert got.state is JobState.QUEUED
+
+
+def test_cli_answer_non_tty_usage_error(api_server, monkeypatch, capsys):
+    url, settings, engine = api_server
+    monkeypatch.setenv("DREAM_API_URL", url)
+    monkeypatch.setenv("DREAM_API_TOKEN", settings.api_token)
+    job_id = _park(engine)
+    # Not a TTY and no answers given: a usage error, not a crash.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert main(["answer", job_id]) == 2
+    assert "answer" in capsys.readouterr().err
+
+
+def test_api_client_answer_posts_the_body(api_server):
+    url, settings, engine = api_server
+    client = ApiClient(url, settings.api_token)
+    job_id = _park(engine)
+    result = client.answer(job_id, ["watercolor", "calm"])
+    assert result["state"] == "queued"
+    assert result["answers"] == ["watercolor", "calm"]
+    got = engine.get(job_id)
+    assert got.answers == ["watercolor", "calm"]
+
+
+def test_watch_shows_questions_for_a_waiting_job(monkeypatch, capsys):
+    # watch on a parked job shows the questions once and, when stdin is not a
+    # TTY, tells the user how to answer; it keeps polling until the job ends.
+    import dream.cli as cli
+
+    replies = iter([
+        {"state": "waiting_input", "questions": ["Style?", "Mood?"],
+         "path": None, "error": None},
+        {"state": "done", "path": "/tmp/a-finished-image.png", "error": None},
+    ])
+
+    class FakeClient:
+        def get(self, job_id):
+            return next(replies)
+
+    monkeypatch.setattr(cli, "_client", lambda args: FakeClient())
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    args = cli.build_parser().parse_args(["watch", "abc123", "--interval", "0.01"])
+    assert cli.cmd_watch(args) == 0
+    out = capsys.readouterr().out
+    assert "Style?" in out
+    assert "Mood?" in out
+    assert "dream answer abc123" in out   # the non-TTY hint
+    assert "done" in out
