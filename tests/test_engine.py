@@ -272,3 +272,42 @@ def test_restart_does_not_clobber_terminal_jobs(tmp_path) -> None:
         assert engine.get("cancel").state == JobState.CANCELLED
     finally:
         engine.store.close()
+
+
+# -- the question round: answer() guards (questions-feature-plan §6.5) -------
+
+
+def _park(engine: DreamEngine, job: Job) -> Job:
+    """Put a job in waiting_input with questions (the ask round's end state).
+
+    The ask round needs a prompt writer and oMLX; this unit test sets the
+    parked state directly so answer()'s guards can be tested in isolation.
+    """
+    parked = engine.get(job.id)
+    parked.state = JobState.WAITING_INPUT
+    parked.questions = ["Style?", "Mood?", "Palette?"]
+    parked.questions_asked = True
+    engine.store.update_if_active(parked)
+    return parked
+
+
+def test_answer_on_a_job_not_waiting_raises(engine: DreamEngine) -> None:
+    job = engine.submit(description="a fox in the snow")   # QUEUED
+    with pytest.raises(DreamError):
+        engine.answer(job.id, ["a", "b", "c"])
+
+
+def test_answer_on_a_missing_job_raises(engine: DreamEngine) -> None:
+    with pytest.raises(JobNotFound):
+        engine.answer("no-such-job", ["a", "b", "c"])
+
+
+def test_answer_on_a_cancelled_parked_job_raises(engine: DreamEngine) -> None:
+    # The cancel sticks: a parked job that was cancelled is terminal, and
+    # answer() refuses to re-queue it.
+    job = engine.submit(description="a fox in the snow")
+    _park(engine, job)
+    assert engine.cancel(job.id) is True
+    assert engine.get(job.id).state == JobState.CANCELLED
+    with pytest.raises(DreamError):
+        engine.answer(job.id, ["a", "b", "c"])

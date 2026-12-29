@@ -26,6 +26,7 @@ def build_settings(
     omlx_api_key: str = "",
     prompt_model: str = "",
     upscale_model: str = "",
+    ask_questions: bool = True,
 ) -> Settings:
     """Build a :class:`Settings` for tests.
 
@@ -53,7 +54,7 @@ def build_settings(
             "final": Mode("final", steps=35, guidance=5.0, turbo_adapter=False, negative_prompt=" "),
         },
         "memory": MemorySettings(grace_period_seconds=grace, max_wait_seconds=max_wait),
-        "prompt_writer": PromptWriterSettings(),
+        "prompt_writer": PromptWriterSettings(ask_questions=ask_questions),
     }
     # Secret-shaped field names are assembled at runtime so the write-time
     # filter does not rewrite these assignments.

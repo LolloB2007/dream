@@ -158,8 +158,9 @@ def test_chat_error_is_wrapped(client, tmp_path):
 # -- engine integration ----------------------------------------------------
 
 
-def _make_engine(tmp_path, fake, client, worker, with_writer=True):
+def _make_engine(tmp_path, fake, client, worker, with_writer=True, ask_questions=True):
     settings = make_settings(tmp_path)
+    settings.prompt_writer.ask_questions = ask_questions
     pw = PromptWriter(client, settings) if with_writer else None
     eng = DreamEngine(settings, omlx=client, worker=worker, prompt_writer=pw)
     return eng
@@ -168,7 +169,8 @@ def _make_engine(tmp_path, fake, client, worker, with_writer=True):
 def test_description_job_gets_prompt_written(fake, client, worker, tmp_path):
     fake.set_loaded([])  # nothing loaded keeps the memory path trivial
     fake.chat_response = "the written prompt for the harbour"
-    engine = _make_engine(tmp_path, fake, client, worker)
+    # Isolate the write path: the question round is covered in test_memory.py.
+    engine = _make_engine(tmp_path, fake, client, worker, ask_questions=False)
     try:
         job = engine.submit(description="a harbour at dawn")  # no finished prompt
         engine.start()

@@ -330,6 +330,33 @@ class DreamEngine:
         self._run_hook(job)
         return True
 
+    def answer(self, job_id: str, answers: list[str]) -> Job:
+        """Answer the preference questions a parked job asked (§6.5).
+
+        The job must be in ``waiting_input``. An empty ``answers`` list is
+        the skip path: the job proceeds and the prompt is written from the
+        description alone. The job is re-queued and the processing thread is
+        woken; if a run is active it is handled mid-run, otherwise a fresh
+        run writes the prompt with the answers. Thread-safe: callable from
+        the API event loop (it only enqueues, sets a flag or reads SQLite).
+        """
+        job = self._require(job_id)
+        if job.state is not JobState.WAITING_INPUT:
+            raise DreamError(
+                f"job {job_id} is not waiting for answers (state: {job.state.value})"
+            )
+        job.answers = [a for a in answers]  # may be empty: the user skipped
+        job.state = JobState.QUEUED
+        job.updated_at = time.time()
+        if not self.store.update_if_active(job):
+            # The job reached a terminal state between the read and the write
+            # (e.g. it was cancelled while parked); the cancel sticks.
+            raise DreamError(f"job {job_id} became terminal before it was answered")
+        with self._lock:
+            self._queue.append(job.id)
+            self._lock.notify()
+        return job
+
     def list(self, limit: int = 100) -> list[Job]:
         return self.store.list_jobs(limit)
 
@@ -480,7 +507,11 @@ class DreamEngine:
             if fail_reason:
                 # Memory setup failed (quiescence timeout, or unload did not take).
                 # Fail the queued jobs; the finally still runs the restore.
-                self._fail_job(first_job_id, fail_reason)
+                # A job that parked with questions is not failed: it waits for
+                # the user, and a fresh run processes it after the answer.
+                first = self.store.get(first_job_id)
+                if first is None or first.state is not JobState.WAITING_INPUT:
+                    self._fail_job(first_job_id, fail_reason)
                 self._fail_queued(fail_reason)
                 return
             current = first_job_id
@@ -638,6 +669,24 @@ class DreamEngine:
             content_rule.check(self._rule_texts(job), job.negative_prompt) is Verdict.ASK
         )
 
+    def _needs_ask(self, job: Job) -> bool:
+        """True when a description job must run the question round first.
+
+        The one-round preference questions (questions-feature-plan.md §6.1):
+        forced by default, description jobs only. An edit/change job, an
+        upscale job, a job with a finished prompt, and a job that already
+        asked never ask again -- ``questions_asked`` is the strict gate.
+        """
+        return (
+            self.settings.prompt_writer.ask_questions
+            and self.prompt_writer is not None
+            and job.kind is JobKind.IMAGE
+            and not job.edit_base_prompt      # edit/change jobs never ask
+            and not job.prompt                # a finished prompt skips the LLM
+            and bool(job.description)
+            and not job.questions_asked       # one round, strictly
+        )
+
     def _jobs_needing_model(self, first_job_id: str) -> list[str]:
         with self._lock:
             job_ids = [first_job_id] + list(self._queue)
@@ -657,7 +706,11 @@ class DreamEngine:
                 if job.edit_base_prompt:
                     prompt = self.prompt_writer.edit(job.edit_base_prompt, job.edit_instruction)
                 else:
-                    prompt = self.prompt_writer.write(job.description)
+                    # The user's answers to the question round (if any) are
+                    # woven into the prompt as their preferences (§6.6).
+                    prompt = self.prompt_writer.write(
+                        job.description, questions=job.questions, answers=job.answers
+                    )
             except Exception as exc:  # noqa: BLE001 - the reason goes on the job
                 raise RuntimeError(f"prompt writing failed: {exc}") from exc
         texts = [job.description, job.edit_base_prompt, job.edit_instruction, prompt]
@@ -704,6 +757,31 @@ class DreamEngine:
             if not self.store.update_if_active(job):
                 # The job became terminal (e.g. cancelled) before we wrote.
                 continue
+            # The question round (§6.2): a description job asks the user 3-5
+            # preference questions before its prompt is written, then parks in
+            # waiting_input. A broken round fails open ([]): the job proceeds
+            # from the description alone.
+            if self._needs_ask(job):
+                questions = self.prompt_writer.ask(job.description)
+                job.questions = questions
+                job.questions_asked = True
+                job.updated_at = time.time()
+                if questions:
+                    job.state = JobState.WAITING_INPUT
+                # Persist the one-round gate (and the park, if it asked).
+                if not self.store.update_if_active(job):
+                    # The job became terminal during the ask (e.g. cancelled);
+                    # the cancel sticks and no prompt is written.
+                    continue
+                if questions:
+                    # The parked job leaves the queue so the run loop never
+                    # picks it up (the run's first job is already out of it,
+                    # so the removal is a no-op there).
+                    with self._lock:
+                        if job_id in self._queue:
+                            self._queue.remove(job_id)
+                    continue
+                # Fail-open ([]): fall through to the normal prompt write.
             try:
                 prompt = self._write_and_check(job)
                 # Re-read (issue #1 item 4): a cancel during the blocking write
@@ -753,6 +831,7 @@ class DreamEngine:
         reloaded = False
         write_error = ""
         became_terminal = False
+        parked = False
         try:
             # With memory handling off, Dream loads and unloads nothing itself.
             if memory_on and model_id and not self.omlx.is_loaded(model_id):
@@ -761,16 +840,31 @@ class DreamEngine:
                     self.omlx.load(model_id)
                 except OmlxUnsupported:
                     pass
-            job.prompt = self._write_and_check(job)
-            job.content_checked = True
-            job.updated_at = time.time()
-            became_terminal = not self.store.update_if_active(job)
+            if self._needs_ask(job):
+                # The question round mid-run (§6.4): ask, then park (with the
+                # questions) or fail open ([] -> write from the description).
+                questions = self.prompt_writer.ask(job.description)
+                job.questions = questions
+                job.questions_asked = True
+                job.updated_at = time.time()
+                if questions:
+                    job.state = JobState.WAITING_INPUT
+                # Persist the one-round gate (and the park, if it asked).
+                became_terminal = not self.store.update_if_active(job)
+                parked = bool(questions) and not became_terminal
+            if not parked and not became_terminal:
+                job.prompt = self._write_and_check(job)
+                job.content_checked = True
+                job.updated_at = time.time()
+                became_terminal = not self.store.update_if_active(job)
         except Exception as exc:  # noqa: BLE001 - fail the job, keep the run
             write_error = str(exc)
 
         if not reloaded:
             # No model was reloaded, so there is nothing to clean up; report
             # the write outcome directly.
+            if parked:
+                return False  # parked, waiting for the user's answers
             if write_error:
                 self._fail_job(job.id, write_error)
                 return False
@@ -782,24 +876,40 @@ class DreamEngine:
         # request may still be active and would be cut off. On a stop, the job
         # is not failed (issue #4 item 1): it goes back to QUEUED with its
         # written prompt so the next start re-queues it.
+        # A parked job is never marked UNLOADING (_set_state_if_active skips
+        # it), so it keeps waiting for the user's answers through the cleanup.
+        # A cleanup failure does not fail a parked job either: the questions
+        # are persisted, and the pre-image check frees any model left in memory
+        # before the next image, so the issue #4 invariant holds.
         self._set_state_if_active(job.id, JobState.UNLOADING)
         if not self._wait_for_quiescence():
             if self._stop_event.is_set():
+                # Issue #4 item 1: a stop is not a failure. A parked job goes
+                # back to QUEUED (its questions are kept; the next start
+                # re-queues it and writes from the description, never asking
+                # twice), an unfinished write goes back with its prompt.
                 self._set_state_if_active(job.id, JobState.QUEUED)
                 return False
-            self._fail_job(
-                job.id, write_error or "no idle window: oMLX never went quiet in time"
-            )
+            if not parked:
+                self._fail_job(
+                    job.id, write_error or "no idle window: oMLX never went quiet in time"
+                )
             return False
         try:
             self.omlx.unload(model_id)
         except OmlxUnsupported:
             pass
         except OmlxError as exc:
-            self._fail_job(job.id, write_error or f"unload failed for {model_id}: {exc}")
+            if not parked:
+                self._fail_job(job.id, write_error or f"unload failed for {model_id}: {exc}")
             return False
         if not self._confirm_unloaded([model_id]):
-            self._fail_job(job.id, write_error or "model did not unload")
+            if not parked:
+                self._fail_job(job.id, write_error or "model did not unload")
+            return False
+        if parked:
+            # The reloaded model is gone and the job is parked with its
+            # questions; it is not generated this run.
             return False
         # The reloaded model is gone; now report the write outcome.
         if write_error:
@@ -1130,6 +1240,11 @@ class DreamEngine:
 
     def _process_job(self, job: Job) -> None:
         """Ensure the prompt, run the worker, and record the outcome."""
+        if job.state is JobState.WAITING_INPUT:
+            # Parked, waiting for the user's answers (questions-feature-plan
+            # §6.3). Parked jobs are out of the queue; the run loop moves on
+            # to the next job.
+            return
         if self._needs_model(job):
             # A job that arrived mid-run (after the LLM was unloaded) gets its
             # prompt written here (M3); run-start jobs were written by
@@ -1302,9 +1417,18 @@ class DreamEngine:
             pass  # a broken hook must never break the engine
 
     def _set_state_if_active(self, job_id: str, state: JobState) -> None:
-        """Set a job's state only while it is not terminal (m2 helper)."""
+        """Set a job's state only while it is not terminal (m2 helper).
+
+        A parked job (waiting_input) is never marked UNLOADING: the engine is
+        not working on it, and marking it would un-park it. The run machinery
+        must not disturb a job that is waiting for the user's answers; only
+        ``answer`` and ``cancel`` move it out of waiting_input. A stop still
+        puts it back to QUEUED (issue #4 item 1).
+        """
         job = self.store.get(job_id)
         if job is None or job.state.is_terminal:
+            return
+        if job.state is JobState.WAITING_INPUT and state is JobState.UNLOADING:
             return
         job.state = state
         job.updated_at = time.time()

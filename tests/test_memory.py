@@ -44,9 +44,18 @@ from fake_worker import FakeWorker
 # -- helpers ---------------------------------------------------------------
 
 
-def make_mem_settings(tmp_path: Path, grace: float = 0.05, max_wait: float = 0.5) -> Settings:
-    """Settings with short memory timings so the tests run fast."""
-    return build_settings(tmp_path, grace=grace, max_wait=max_wait)
+def make_mem_settings(
+    tmp_path: Path, grace: float = 0.05, max_wait: float = 0.5, ask_questions: bool = False
+) -> Settings:
+    """Settings with short memory timings so the tests run fast.
+
+    The question round is off by default here: these tests pin the memory
+    orchestration, not the question round (which has its own tests below and
+    in test_engine.py). Pass ``ask_questions=True`` to exercise the round.
+    """
+    return build_settings(
+        tmp_path, grace=grace, max_wait=max_wait, ask_questions=ask_questions
+    )
 
 
 def wait_for(predicate, timeout: float = 5.0) -> bool:
@@ -631,11 +640,16 @@ class _BlockingWriter:
         self.release = threading.Event()
         self.written: list = []
 
-    def write(self, description: str) -> str:
+    def write(self, description: str, questions=None, answers=None) -> str:
         self.written.append(description)
         self.entered.set()
         self.release.wait(timeout=10)
         return "a written prompt"
+
+    def ask(self, description: str) -> list[str]:
+        # No question round for this double: the write blocks as before, and
+        # the question round is covered by its own tests with a real writer.
+        return []
 
     def edit(self, base_prompt: str, instruction: str) -> str:
         self.written.append((base_prompt, instruction))
@@ -1107,3 +1121,302 @@ def test_midrun_default_model_is_unloaded_before_image(fake, client, worker, tmp
     finally:
         engine.stop()
         engine.store.close()
+
+
+# -- the question round (questions-feature-plan.md §6) ----------------------
+
+
+def _chat_kinds(fake) -> list[str]:
+    """Classify the fake's chat calls by system prompt: ask / write / edit.
+
+    Relies on the default system prompts of PromptWriter (these tests do not
+    override them), so a test can assert which round ran and how often.
+    """
+    kinds = []
+    for req in fake.chat_requests:
+        system = req["messages"][0]["content"]
+        if system.startswith("You are preparing"):
+            kinds.append("ask")
+        elif system.startswith("You write prompts"):
+            kinds.append("write")
+        elif system.startswith("You edit"):
+            kinds.append("edit")
+        else:
+            kinds.append("other")
+    return kinds
+
+
+def _make_ask_engine(tmp_path, client, worker, omlx_model="qwen",
+                     ask_questions=True, **mem_kw):
+    """An engine with a real prompt writer and the question round configured."""
+    settings = make_mem_settings(tmp_path, ask_questions=ask_questions, **mem_kw)
+    settings.omlx_model = omlx_model
+    pw = PromptWriter(client, settings)
+    return DreamEngine(settings, omlx=client, worker=worker, prompt_writer=pw)
+
+
+def test_description_job_parks_with_questions(fake, client, worker, tmp_path):
+    # A description job with the question round on asks 3-5 preference
+    # questions, parks in waiting_input, and generates nothing. The prompt
+    # model rode the run's memory orchestration and is unloaded afterwards.
+    fake.set_loaded([])  # the ask chat auto-loads the model, then it is freed
+    fake.chat_replies = ["1. Style or medium?\n2. Mood?\n3. Palette?"]
+    engine = _make_ask_engine(tmp_path, client, worker)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.WAITING_INPUT) == JobState.WAITING_INPUT
+        got = engine.get(job.id)
+        assert got.questions == ["Style or medium?", "Mood?", "Palette?"]
+        assert got.questions_asked is True
+        assert got.prompt == ""          # parked before any prompt was written
+        assert worker.calls == []        # no image was made
+        assert wait_for_run_done(engine)
+        # The ask chat loaded qwen; the run freed it before ending.
+        assert fake.unload_count("qwen") == 1
+        assert fake.loaded_snapshot() == []
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_answer_writes_from_description_and_answers(fake, client, worker, tmp_path):
+    # One round, strictly: after the answer the job writes from the
+    # description plus the answers and never asks again (exactly one ask chat).
+    fake.set_loaded([])
+    fake.chat_replies = ["1. Style?\n2. Mood?\n3. Palette?"]   # the ask reply
+    fake.chat_response = "a prompt written with the answers"   # the write reply
+    engine = _make_ask_engine(tmp_path, client, worker)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.WAITING_INPUT) == JobState.WAITING_INPUT
+        assert wait_for_run_done(engine)
+        answered = engine.answer(job.id, ["watercolor", "calm", "cool tones"])
+        assert answered.state == JobState.QUEUED
+        assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+        got = engine.get(job.id)
+        assert got.prompt == "a prompt written with the answers"
+        assert got.questions_asked is True       # one round only
+        kinds = _chat_kinds(fake)
+        assert kinds.count("ask") == 1           # asked once, never twice
+        assert kinds.count("write") == 1
+        # The answers reached the write as the user's preferences.
+        write_chat = next(r for r in fake.chat_requests
+                          if r["messages"][0]["content"].startswith("You write prompts"))
+        assert "watercolor" in write_chat["messages"][-1]["content"]
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_answer_skip_writes_from_description_alone(fake, client, worker, tmp_path):
+    # An empty answers list is the skip path: the job proceeds and the prompt
+    # is written from the description alone (no Q/A block in the write).
+    fake.set_loaded([])
+    fake.chat_replies = ["1. Style?\n2. Mood?\n3. Palette?"]
+    fake.chat_response = "a prompt written from the description"
+    engine = _make_ask_engine(tmp_path, client, worker)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.WAITING_INPUT) == JobState.WAITING_INPUT
+        assert wait_for_run_done(engine)
+        answered = engine.answer(job.id, [])
+        assert answered.answers == []
+        assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+        got = engine.get(job.id)
+        assert got.prompt == "a prompt written from the description"
+        write_chat = next(r for r in fake.chat_requests
+                          if r["messages"][0]["content"].startswith("You write prompts"))
+        # No answers block: the user turn is just the description.
+        assert write_chat["messages"][-1]["content"] == "a fox in the snow"
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_fail_open_writes_without_parking(fake, client, worker, tmp_path):
+    # A broken question round fails open: a reply that never parses to 3-5
+    # questions yields [], the job writes from the description and never
+    # parks, and questions_asked is still True (the round was attempted).
+    fake.set_loaded([])
+    fake.chat_response = "just one question: what style?"   # parses to 1 question
+    engine = _make_ask_engine(tmp_path, client, worker)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+        got = engine.get(job.id)
+        assert got.questions == []            # no questions stored
+        assert got.questions_asked is True    # the round was attempted
+        assert got.prompt                     # written from the description
+        kinds = _chat_kinds(fake)
+        assert kinds.count("ask") == 2       # the ask + its one retry
+        assert kinds.count("write") == 1
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_midrun_ask_parks_and_frees_model(fake, client, worker, tmp_path):
+    # Issue #4 invariant on the parked mid-run path: a job that asks while an
+    # image generates reloads the prompt model, parks, and the reloaded model
+    # is freed before the run ends (nothing is left in memory).
+    fake.set_loaded([])  # recorded=[] so the end-of-run restore is trivial
+    fake.chat_replies = ["1. Style?\n2. Mood?\n3. Palette?"]
+    engine = _make_ask_engine(tmp_path, client, worker)
+    try:
+        # A holds the run open while generating (the LLM is unloaded).
+        job_a = engine.submit(prompt="a prompt that holds the run open", simulate="hang")
+        engine.start()
+        assert wait_for_state(engine, job_a.id, JobState.GENERATING) == JobState.GENERATING
+        # B arrives mid-run and needs the question round.
+        job_b = engine.submit(description="a fox crossing a snowy forest")
+        # Finish A so B is processed mid-run.
+        assert engine.cancel(job_a.id) is True
+        # B asks mid-run and parks.
+        assert wait_for_state(engine, job_b.id, JobState.WAITING_INPUT) == JobState.WAITING_INPUT
+        got_b = engine.get(job_b.id)
+        assert got_b.questions == ["Style?", "Mood?", "Palette?"]
+        assert got_b.questions_asked is True
+        assert got_b.prompt == ""             # parked before any prompt was written
+        assert wait_for_run_done(engine)
+        # The model the mid-run ask reloaded is freed (issue #4 invariant).
+        assert fake.unload_count("qwen") == 1
+        assert "qwen" not in fake.loaded_snapshot()
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_stop_during_parked_midrun_ask_requeues(fake, client, worker, tmp_path):
+    # Issue #4 item 1: a stop that lands while the parked mid-run ask waits
+    # for a quiet window does not fail the job. It goes back to QUEUED with
+    # its questions kept, so the next start writes from the description.
+    fake.set_loaded(["qwen"])
+    fake.chat_replies = ["1. Style?\n2. Mood?\n3. Palette?"]
+    engine = _make_ask_engine(tmp_path, client, worker, max_wait=5.0)
+    try:
+        job_a = engine.submit(prompt="a prompt that holds the run open", simulate="hang")
+        engine.start()
+        assert wait_for_state(engine, job_a.id, JobState.GENERATING) == JobState.GENERATING
+        job_b = engine.submit(description="a fox crossing a snowy forest")
+        # oMLX never goes quiet, so B's post-ask cleanup waits.
+        fake.active_requests = 1
+        assert engine.cancel(job_a.id) is True
+        # B asks mid-run and parks (WAITING_INPUT) before the cleanup wait.
+        assert wait_for_state(engine, job_b.id, JobState.WAITING_INPUT) == JobState.WAITING_INPUT
+        # Stop while the cleanup quiet wait is still waiting.
+        stopper = threading.Thread(target=engine.stop)
+        stopper.start()
+        assert wait_for(lambda: engine._stop_event.is_set(), timeout=5)
+        stopper.join(timeout=10)
+        # B went back to QUEUED: not failed, not left parked.
+        assert wait_for_state(engine, job_b.id, JobState.QUEUED) == JobState.QUEUED
+        got = engine.get(job_b.id)
+        assert got.questions_asked is True    # the round is not repeated
+        assert got.questions                  # the questions are kept
+    finally:
+        engine.stop()
+        fake.active_requests = 0
+        engine.store.close()
+
+
+def test_cancel_parked_job(fake, client, worker, tmp_path):
+    # A parked job is non-terminal: cancel works on it like on a queued job.
+    fake.set_loaded([])
+    fake.chat_replies = ["1. Style?\n2. Mood?\n3. Palette?"]
+    engine = _make_ask_engine(tmp_path, client, worker)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.WAITING_INPUT) == JobState.WAITING_INPUT
+        assert wait_for_run_done(engine)
+        assert engine.cancel(job.id) is True
+        assert engine.get(job.id).state == JobState.CANCELLED
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_delete_parked_job(fake, client, worker, tmp_path):
+    # A parked job is not saved, so delete is allowed on it.
+    fake.set_loaded([])
+    fake.chat_replies = ["1. Style?\n2. Mood?\n3. Palette?"]
+    engine = _make_ask_engine(tmp_path, client, worker)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.WAITING_INPUT) == JobState.WAITING_INPUT
+        assert wait_for_run_done(engine)
+        engine.delete(job.id)
+        assert engine.get(job.id) is None
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_ask_disabled_writes_without_asking(fake, client, worker, tmp_path):
+    # ask_questions = false: no question round, a normal single write.
+    fake.set_loaded([])
+    fake.chat_response = "a prompt written without questions"
+    engine = _make_ask_engine(tmp_path, client, worker, ask_questions=False)
+    try:
+        job = engine.submit(description="a fox in the snow")
+        engine.start()
+        assert wait_for_state(engine, job.id, JobState.DONE) == JobState.DONE
+        got = engine.get(job.id)
+        assert got.questions == []
+        assert got.questions_asked is False
+        assert got.prompt == "a prompt written without questions"
+        assert _chat_kinds(fake) == ["write"]   # exactly one chat, no ask
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_edit_job_never_asks(fake, client, worker, tmp_path):
+    # A change/edit job keeps its instruction and never asks, even with the
+    # question round on (edit jobs are excluded by _needs_ask).
+    fake.set_loaded([])
+    fake.chat_response = "an edited prompt"
+    engine = _make_ask_engine(tmp_path, client, worker)
+    try:
+        source = engine.submit(prompt="a base prompt")
+        edit_job = engine.change(source.id, "make it colder")
+        engine.start()
+        assert wait_for_state(engine, edit_job.id, JobState.DONE) == JobState.DONE
+        got = engine.get(edit_job.id)
+        assert got.questions == []
+        assert got.questions_asked is False
+        assert _chat_kinds(fake) == ["edit"]    # edited, never asked
+    finally:
+        engine.stop()
+        engine.store.close()
+
+
+def test_parked_job_survives_restart(fake, client, worker, tmp_path):
+    # waiting_input is not recoverable: a parked job is left exactly as it is
+    # across a restart -- questions and all -- neither re-queued nor failed.
+    fake.set_loaded([])
+    fake.chat_replies = ["1. Style?\n2. Mood?\n3. Palette?"]
+    engine = _make_ask_engine(tmp_path, client, worker)
+    job = engine.submit(description="a fox in the snow")
+    engine.start()
+    assert wait_for_state(engine, job.id, JobState.WAITING_INPUT) == JobState.WAITING_INPUT
+    assert wait_for_run_done(engine)
+    engine.stop()
+    engine.store.close()
+
+    engine2 = _make_ask_engine(tmp_path, client, worker)
+    try:
+        assert list(engine2._queue) == []      # not re-queued
+        got = engine2.get(job.id)
+        assert got is not None
+        assert got.state == JobState.WAITING_INPUT   # not failed
+        assert got.questions == ["Style?", "Mood?", "Palette?"]
+        assert got.questions_asked is True
+    finally:
+        engine2.stop()
+        engine2.store.close()

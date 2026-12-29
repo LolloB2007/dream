@@ -52,8 +52,12 @@ class Bench:
                 bench.loaded_during_images.append(bench.fake.loaded_snapshot())
                 return super().run(spec, **kwargs)
 
+        # The question round is off here: these tests pin the prompt-model
+        # memory orchestration and the content rule with scripted chat
+        # replies; the question round is covered in test_memory.py.
         self.settings = build_settings(
-            tmp_path, grace=0.05, max_wait=max_wait, prompt_model=prompt_model
+            tmp_path, grace=0.05, max_wait=max_wait, prompt_model=prompt_model,
+            ask_questions=False,
         )
         self.settings.omlx_model = "chat"
         self.worker = Worker(hang_timeout=10.0)
