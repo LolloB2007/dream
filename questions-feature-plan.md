@@ -405,21 +405,26 @@ so tests can toggle it.
 
 Branch: `feat/questions-round` (cut from `main` before C0).
 
-- **C0** — this plan file. Commit.
-- **C1** — foundation: `JobState.WAITING_INPUT`, `Job` fields, storage columns +
+All checkpoints **C0–C7 complete**. Full suite 306 green in the working tree and
+in a fresh clone (`uv sync` + tests + CLI/MCP entry points); the secret/personal
+scan is clean — no home paths, secrets or weights in file content, commit
+messages or blob sizes.
+
+- **C0** ✓ — this plan file. Commit.
+- **C1** ✓ — foundation: `JobState.WAITING_INPUT`, `Job` fields, storage columns +
   migration + decode, `PromptWriterSettings.ask_questions`/`ask_system_prompt`,
   config.toml parsing. Tests: storage + settings. Commit.
-- **C2** — `PromptWriter.ask`, `_parse_questions`, answers-aware `write`.
+- **C2** ✓ — `PromptWriter.ask`, `_parse_questions`, answers-aware `write`.
   Tests. Commit.
-- **C3** — engine: `_needs_ask`, ask round in `_write_prompts` and
+- **C3** ✓ — engine: `_needs_ask`, ask round in `_write_prompts` and
   `_write_prompt_midrun`, `_process_job` skip, `answer`, answers into
   `_write_and_check`. Tests (the core, including the memory invariants). Commit.
-- **C4** — API: `POST /jobs/{id}/answers`, `_job_to_dict` fields. Tests. Commit.
-- **C5** — CLI: `ApiClient.answer`, `dream answer` (+`--skip`, TTY), watch
+- **C4** ✓ — API: `POST /jobs/{id}/answers`, `_job_to_dict` fields. Tests. Commit.
+- **C5** ✓ — CLI: `ApiClient.answer`, `dream answer` (+`--skip`, TTY), watch
   integration. Tests. Commit.
-- **C6** — MCP: `answer_job` tool, updated descriptions/instructions. Tests.
+- **C6** ✓ — MCP: `answer_job` tool, updated descriptions/instructions. Tests.
   Commit.
-- **C7** — README section, full suite green, fresh-clone sanity + the
+- **C7** ✓ — README section, full suite green, fresh-clone sanity + the
   secret/personal-info scan from docs/PLAN.md step 11. Commit.
 
 Each checkpoint: `uv run pytest` green before `git commit`. Never push.

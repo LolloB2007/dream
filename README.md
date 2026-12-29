@@ -67,6 +67,25 @@ The word lists are mostly English and the judgement is only as good as the
 model that makes it. The rule reduces the risk; it does not remove your
 responsibility for what you make.
 
+## Preference questions
+
+Before the prompt model writes an image prompt from a plain-language
+`--description`, it asks **one round of 3–5 short preference questions** —
+style, mood, palette, lighting, composition — about only what the description
+leaves open. You answer once; the prompt is then written from the description
+plus your answers. One round, never a second.
+
+A job that asks pauses in the `waiting_input` state and leaves the queue: it
+holds no model in memory and blocks nothing. Answer it with
+`dream answer <job_id> <answer> ...` (or `--skip` to proceed without), or let
+`dream watch <job_id>` prompt you inline; over MCP, `get_job` shows the
+questions and `answer_job` submits the answers. Change/edit and upscale jobs
+never ask.
+
+The round is **on by default**; set `ask_questions = false` under
+`[prompt_writer]` in `config.toml` to turn it off. A broken question round
+fails open: the job proceeds from the description alone.
+
 ## Requirements
 
 - macOS, Python 3.11+, [uv](https://docs.astral.sh/uv/).
@@ -108,6 +127,8 @@ uv run dream list                  # recent jobs
 uv run dream upscale <job_id>      # a 2x larger version, as a new job (--factor 2-4)
 uv run dream save <job_id>         # move a finished draft to the output folder
 uv run dream cancel <job_id>
+uv run dream answer <job_id> <answer> ...  # answer a waiting job's questions
+uv run dream answer <job_id> --skip       # proceed without answering
 ```
 
 A `--description` is turned into a prompt by the local LLM (oMLX); a
@@ -124,6 +145,7 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 | `/jobs` | GET | list jobs (`?limit=`) |
 | `/jobs/{id}` | GET | status/details |
 | `/jobs/{id}/cancel` | POST | cancel a queued or generating job |
+| `/jobs/{id}/answers` | POST | answer a waiting job's preference questions (an empty list skips) |
 | `/jobs/{id}/save` | POST | move a finished draft to the output folder |
 | `/jobs/{id}/change` | POST | edit an earlier job's prompt with an instruction; the new job reuses its seed, size and mode (**experimental**, see below) |
 | `/jobs/{id}/upscale` | POST | make a larger version of a finished image (optional `factor`, 2 to 4); returns a new job id (202) |
@@ -136,8 +158,8 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 uv run python -m dream.mcp_server
 ```
 
-A stdio MCP server exposing seven tools: `generate_image`, `get_job`,
-`list_jobs`, `cancel_job`, `save_image`, `change_image`, `upscale_image`. It reads
+A stdio MCP server exposing eight tools: `generate_image`, `get_job`,
+`list_jobs`, `cancel_job`, `save_image`, `change_image`, `upscale_image`, `answer_job`. It reads
 `DREAM_API_URL` (or `DREAM_API_PORT`) and `DREAM_API_TOKEN` from the
 environment or `.env`.
 
@@ -148,8 +170,8 @@ finished job returns the file path.
 
 ## Jobs and files
 
-States: `queued` → (`writing_prompt`) → `unloading` → `generating` →
-`done` | `failed` | `cancelled`. `saved` (0/1) is orthogonal to the state.
+States: `queued` → (`waiting_input` for a description job that asked) →
+(`writing_prompt`) → `unloading` → `generating` → `done` | `failed` | `cancelled`. `saved` (0/1) is orthogonal to the state.
 
 Images are named `<job-id>.png` (the job's uuid hex) — never the prompt. Unsaved
 drafts live in the state directory (`DREAM_STATE_DIR`, default `~/.dream`)
@@ -183,8 +205,9 @@ on MFlux. Set `DREAM_UPSCALE_MODEL` to the folder of
   negative prompt. Add new modes by copying a block.
 - `[memory]` — `enabled` (false disables all unload/restore),
   `grace_period_seconds`, `max_wait_seconds`
-- `[prompt_writer]` — temperature, max words, timeout; system prompts have
-  code defaults and can be overridden
+- `[prompt_writer]` — temperature, max words, timeout, `ask_questions` (the
+  preference-question round, on by default); system prompts have code defaults
+  and can be overridden
 
 `.env` (secrets / machine-specific): `DREAM_OMLX_URL`, `DREAM_OMLX_API_KEY`,
 `DREAM_OMLX_MODEL`, `DREAM_PROMPT_MODEL` (optional: a separate, smaller model
