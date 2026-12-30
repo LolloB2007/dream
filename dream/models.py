@@ -33,10 +33,12 @@ class JobState(str, enum.Enum):
 
 
 class JobKind(str, enum.Enum):
-    """What a job makes: a new image, or a larger version of one."""
+    """What a job makes: a new image, a larger version of one, or a new image
+    guided by reference images."""
 
     IMAGE = "image"
     UPSCALE = "upscale"
+    REFERENCE = "reference"
 
 
 @dataclass
@@ -100,3 +102,6 @@ class Job:
     questions: list[str] = field(default_factory=list)
     answers: list[str] = field(default_factory=list)
     questions_asked: bool = False
+    # Reference image file paths for a reference job (first is the edit
+    # source). Empty for other kinds.
+    reference_paths: list[str] = field(default_factory=list)

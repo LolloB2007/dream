@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     peak_memory_gb  REAL NOT NULL DEFAULT 0.0,
     questions       TEXT NOT NULL DEFAULT '',
     answers         TEXT NOT NULL DEFAULT '',
-    questions_asked INTEGER NOT NULL DEFAULT 0
+    questions_asked INTEGER NOT NULL DEFAULT 0,
+    reference_paths TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC);
 """
@@ -64,6 +65,7 @@ _ADDED_COLUMNS = {
     "questions": "TEXT NOT NULL DEFAULT ''",
     "answers": "TEXT NOT NULL DEFAULT ''",
     "questions_asked": "INTEGER NOT NULL DEFAULT 0",
+    "reference_paths": "TEXT NOT NULL DEFAULT ''",
 }
 
 # Column order used for INSERT/UPDATE and for row -> Job mapping.
@@ -97,6 +99,7 @@ _COLUMNS = (
     "questions",
     "answers",
     "questions_asked",
+    "reference_paths",
 )
 
 
@@ -148,6 +151,7 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         questions=_decode_list(row["questions"]),
         answers=_decode_list(row["answers"]),
         questions_asked=bool(row["questions_asked"]),
+        reference_paths=_decode_list(row["reference_paths"]),
     )
 
 
@@ -308,7 +312,7 @@ class JobStore:
                 value = JobKind(value).value
             elif col in ("saved", "content_checked", "questions_asked"):
                 value = 1 if value else 0
-            elif col in ("questions", "answers"):
+            elif col in ("questions", "answers", "reference_paths"):
                 value = json.dumps(value)
             out.append(value)
         return tuple(out)
