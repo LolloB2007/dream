@@ -45,6 +45,14 @@ class UpscaleRequest(BaseModel):
     factor: int = 2
 
 
+class ReferenceRequest(BaseModel):
+    prompt: str = ""
+    reference_paths: list[str] = []
+    seed: int | None = None
+    width: int | None = None
+    height: int | None = None
+
+
 class AnswerRequest(BaseModel):
     answers: list[str] = []
 
@@ -74,6 +82,7 @@ def _job_to_dict(job: Job) -> dict:
         "questions": job.questions,
         "answers": job.answers,
         "questions_asked": job.questions_asked,
+        "reference_paths": job.reference_paths,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -204,6 +213,20 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
         except JobNotFound as exc:
             raise HTTPException(status_code=404, detail="job not found") from exc
         except DreamError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"job_id": job.id, "state": job.state.value}
+
+    @app.post("/reference", status_code=202, dependencies=auth)
+    def submit_reference(req: ReferenceRequest) -> dict:
+        try:
+            job = engine.reference(
+                req.prompt,
+                req.reference_paths,
+                seed=req.seed,
+                width=req.width,
+                height=req.height,
+            )
+        except (DreamError, SettingsError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"job_id": job.id, "state": job.state.value}
 
