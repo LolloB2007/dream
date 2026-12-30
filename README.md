@@ -125,6 +125,7 @@ uv run dream submit --prompt "a finished prompt, skips the LLM" --mode final --s
 uv run dream watch <job_id>        # poll until the job finishes
 uv run dream list                  # recent jobs
 uv run dream upscale <job_id>      # a 2x larger version, as a new job (--factor 2-4)
+uv run dream reference --prompt "..." --reference <path> [--reference <path> ...]  # a new image guided by reference images (first is the edit source)
 uv run dream save <job_id>         # move a finished draft to the output folder
 uv run dream cancel <job_id>
 uv run dream answer <job_id> <answer> ...  # answer a waiting job's questions
@@ -149,6 +150,7 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 | `/jobs/{id}/save` | POST | move a finished draft to the output folder |
 | `/jobs/{id}/change` | POST | edit an earlier job's prompt with an instruction; the new job reuses its seed, size and mode (**experimental**, see below) |
 | `/jobs/{id}/upscale` | POST | make a larger version of a finished image (optional `factor`, 2 to 4); returns a new job id (202) |
+| `/reference` | POST | a new image guided by reference images (`prompt`, `reference_paths`, optional `seed`, `width`, `height`); returns a new job id (202) |
 | `/jobs/{id}` | DELETE | delete the record and the draft file (refuses to delete saved images) |
 | `/health` | GET | liveness |
 
@@ -158,8 +160,8 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 uv run python -m dream.mcp_server
 ```
 
-A stdio MCP server exposing eight tools: `generate_image`, `get_job`,
-`list_jobs`, `cancel_job`, `save_image`, `change_image`, `upscale_image`, `answer_job`. It reads
+A stdio MCP server exposing nine tools: `generate_image`, `get_job`,
+`list_jobs`, `cancel_job`, `save_image`, `change_image`, `upscale_image`, `answer_job`, `generate_from_reference`. It reads
 `DREAM_API_URL` (or `DREAM_API_PORT`) and `DREAM_API_TOKEN` from the
 environment or `.env`.
 
@@ -195,6 +197,23 @@ on MFlux. Set `DREAM_UPSCALE_MODEL` to the folder of
 - SeedVR2 works in one step, so there is no step count: `watch` shows how long
   it has been running. A cancel ends the process at once.
 - To change an upscaled image, change the original and upscale again.
+
+## Reference images
+
+`dream reference --prompt "..." --reference <path>` generates a new image
+guided by reference images, using MFlux's Qwen-Image-2.1 edit pipeline. The
+first reference image is the edit source; up to 10 are allowed. The prompt is
+your own instruction for the edit.
+
+- Reference images are file paths on disk; they must exist and are only read.
+  A file that disappears before the job runs fails the job.
+- The content rule checks the prompt. A clear violation fails the job; a merely
+  suggestive prompt fails closed, because reference jobs load no prompt model
+  to judge it.
+- No prompt model is loaded; steps and guidance come from the default mode.
+- It waits in the same queue as images, with the same memory hand-off. The
+  edit pipeline loads a vision tower, so it uses more memory than txt2img.
+- Width and height must be multiples of 32 and at most 4096 pixels.
 
 ## Configuration
 
