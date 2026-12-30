@@ -37,6 +37,15 @@ UPSCALE_DESCRIPTION = (
 )
 
 
+REFERENCE_DESCRIPTION = (
+    "Generate a new image guided by reference images, given as file paths. The "
+    "first reference image is the edit source; up to 10 are allowed. Provide a "
+    "prompt describing the edit. Returns the id of a new job immediately. "
+    "IMPORTANT: end your turn right away and check the job later with get_job — "
+    "your own model is about to be unloaded to free memory."
+)
+
+
 def _call(fn, *args, **kwargs):
     """Run a client call, turning an API error into a structured result."""
     try:
@@ -118,6 +127,14 @@ def create_server(client: ApiClient) -> MCPServer:
     @server.tool(name="upscale_image", description=UPSCALE_DESCRIPTION)
     def upscale_image(job_id: str, factor: int = 2) -> dict:
         return _call(client.upscale, job_id, factor)
+
+    @server.tool(name="generate_from_reference", description=REFERENCE_DESCRIPTION)
+    def generate_from_reference(prompt: str, reference_paths: list[str]) -> dict:
+        if not prompt:
+            return {"error": "provide a prompt for the edit"}
+        if not reference_paths:
+            return {"error": "provide at least one reference image path"}
+        return _call(client.reference, prompt=prompt, reference_paths=reference_paths)
 
     return server
 
