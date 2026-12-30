@@ -164,6 +164,9 @@ class ApiClient:
     def upscale(self, job_id: str, factor: int = 2) -> dict:
         return self._request("POST", f"/jobs/{job_id}/upscale", json={"factor": factor})
 
+    def reference(self, **fields) -> dict:
+        return self._request("POST", "/reference", json=fields)
+
     def delete(self, job_id: str) -> dict:
         return self._request("DELETE", f"/jobs/{job_id}")
 
@@ -410,6 +413,19 @@ def cmd_upscale(args) -> int:
     return 0
 
 
+def cmd_reference(args) -> int:
+    client = _client(args)
+    fields: dict = {"prompt": args.prompt, "reference_paths": args.reference}
+    if args.seed is not None:
+        fields["seed"] = args.seed
+    if args.width:
+        fields["width"] = args.width
+    if args.height:
+        fields["height"] = args.height
+    print(client.reference(**fields)["job_id"])
+    return 0
+
+
 def cmd_cancel(args) -> int:
     client = _client(args)
     client.cancel(args.job_id)
@@ -473,6 +489,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("job_id")
     p.add_argument("--factor", type=int, default=2, help="2 (default), 3 or 4")
 
+    p = sub.add_parser("reference", help="generate a new image guided by reference images")
+    p.add_argument("--prompt", required=True, help="the instruction for the edit")
+    p.add_argument("--reference", action="append", required=True, metavar="PATH",
+                   help="a reference image file; the first is the edit source (up to 10)")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--width", type=int, default=None)
+    p.add_argument("--height", type=int, default=None)
+
     p = sub.add_parser("cancel", help="cancel a queued or generating job")
     p.add_argument("job_id")
 
@@ -496,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
         "list": cmd_list,
         "save": cmd_save,
         "upscale": cmd_upscale,
+        "reference": cmd_reference,
         "cancel": cmd_cancel,
         "answer": cmd_answer,
     }
