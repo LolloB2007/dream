@@ -69,8 +69,11 @@ MAX_SIZE = 4096
 MIN_FACTOR = 2
 MAX_FACTOR = 4
 
+# How many reference images MFlux's edit pipeline accepts (its MAX_REFERENCES).
+MAX_REFERENCES = 10
+
 # How a worker is recognised by its command line after a crash.
-WORKER_SCRIPTS = ("mflux_worker", "mflux_upscale_worker")
+WORKER_SCRIPTS = ("mflux_worker", "mflux_upscale_worker", "mflux_reference_worker")
 
 # How often the processing thread polls oMLX and the worker. Kept small so the
 # memory tests run fast; the real service could raise it via settings later.
@@ -135,6 +138,7 @@ class DreamEngine:
         worker=None,
         prompt_writer=None,
         upscaler=None,
+        reference_worker=None,
     ):
         self.settings = settings
         self.store = store or JobStore(settings.state_dir / "dream.db")
@@ -145,6 +149,7 @@ class DreamEngine:
         self.omlx = omlx
         self.worker = worker
         self.upscaler = upscaler
+        self.reference_worker = reference_worker
         self.prompt_writer = prompt_writer
         self._queue: deque[str] = deque()
         # A Condition (not a plain Lock) so the processing thread can wait for
@@ -299,6 +304,87 @@ class DreamEngine:
             content_checked=True,  # its source passed the rule
             simulate=simulate,
         ))
+
+    def reference(
+        self,
+        prompt: str,
+        reference_paths: list[str],
+        *,
+        seed: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        simulate: str = "",
+    ) -> Job:
+        """Enqueue a new image guided by reference images (the edit pipeline).
+
+        The first reference image is the edit source; up to MAX_REFERENCES are
+        allowed. The prompt is the user's own instruction: reference jobs load
+        no prompt model, so the content rule is checked here and an ``ASK``
+        verdict (which a prompt model would otherwise judge) fails the job.
+        """
+        if not prompt.strip():
+            raise DreamError("a reference job needs a prompt")
+        if not reference_paths:
+            raise DreamError("a reference job needs at least one reference image")
+        if len(reference_paths) > MAX_REFERENCES:
+            raise DreamError(
+                f"at most {MAX_REFERENCES} reference images are allowed, "
+                f"got {len(reference_paths)}"
+            )
+        for path in reference_paths:
+            if not Path(path).is_file():
+                raise DreamError(f"the reference image {path} is not an existing file")
+        if seed is not None and not 0 <= seed < 2**63:
+            raise DreamError(
+                f"seed must be a non-negative integer below 2**63, got {seed}"
+            )
+        for name, value in (("width", width), ("height", height)):
+            if value is not None:
+                if not MIN_SIZE <= value <= MAX_SIZE:
+                    raise DreamError(
+                        f"{name} must be between {MIN_SIZE} and {MAX_SIZE}, got {value}"
+                    )
+                if value % 32:
+                    raise DreamError(f"{name} must be a multiple of 32, got {value}")
+        if seed is None:
+            seed = _random_seed()
+        m = self.settings.mode(None)
+        now = time.time()
+        job = Job(
+            id=uuid.uuid4().hex,
+            created_at=now,
+            updated_at=now,
+            state=JobState.QUEUED,
+            mode="reference",
+            kind=JobKind.REFERENCE,
+            prompt=prompt,
+            negative_prompt=m.negative_prompt,
+            seed=seed,
+            width=width or DEFAULT_WIDTH,
+            height=height or DEFAULT_HEIGHT,
+            reference_paths=[str(p) for p in reference_paths],
+            simulate=simulate,
+        )
+        verdict = content_rule.check(self._rule_texts(job), job.negative_prompt)
+        if verdict is Verdict.REFUSE:
+            # Clear without a model, so nothing is unloaded for it.
+            job.state = JobState.FAILED
+            job.error = content_rule.REFUSED
+            self.store.insert(job)
+            self._run_hook(job)
+            return job
+        if verdict is Verdict.ASK:
+            # A prompt model would judge an ASK verdict, but reference jobs
+            # never load one; the content rule fails a job that gets no answer.
+            job.state = JobState.FAILED
+            job.error = (
+                f"{content_rule.UNCHECKED}: reference jobs load no prompt model "
+                "to judge"
+            )
+            self.store.insert(job)
+            self._run_hook(job)
+            return job
+        return self._enqueue(job)
 
     def cancel(self, job_id: str) -> bool:
         """Cancel a job. Returns True if it was cancelled, False otherwise.
@@ -662,6 +748,10 @@ class DreamEngine:
     def _needs_model(self, job: Job) -> bool:
         """True when a language model must write or judge this job's prompt."""
         if job.kind is JobKind.UPSCALE:
+            return False
+        if job.kind is JobKind.REFERENCE:
+            # The prompt is the user's own instruction and the content rule
+            # checked it at submit; reference jobs load no prompt model.
             return False
         if not job.prompt:
             return True
@@ -1268,6 +1358,12 @@ class DreamEngine:
             if problem:
                 self._fail_job(job.id, problem)
                 return
+        elif job.kind is JobKind.REFERENCE:
+            worker = self.reference_worker
+            spec, problem = self._build_reference_spec(job)
+            if problem:
+                self._fail_job(job.id, problem)
+                return
         else:
             worker, spec = self.worker, self._build_spec(job)
         job.state = JobState.GENERATING
@@ -1369,6 +1465,32 @@ class DreamEngine:
             "factor": job.factor,
             "seed": job.seed,
             "model_path": self.settings.upscale_model,
+            "output_path": str(self.drafts_dir / f"{job.id}.png"),
+            "simulate": job.simulate,
+        }, ""
+
+    def _build_reference_spec(self, job: Job) -> tuple[dict, str]:
+        """The reference worker's spec, or the reason there is none.
+
+        The reference images are looked up now, not at submit: a file removed
+        between the two fails the job instead of the worker crashing on it.
+        Steps and guidance come from the default mode, as a reference job has
+        no mode of its own to carry them.
+        """
+        missing = [p for p in job.reference_paths if not Path(p).is_file()]
+        if missing:
+            return {}, f"the reference image {missing[0]} is gone"
+        m = self.settings.mode(None)
+        return {
+            "prompt": job.prompt,
+            "negative_prompt": job.negative_prompt,
+            "seed": job.seed,
+            "width": job.width,
+            "height": job.height,
+            "steps": m.steps,
+            "guidance": m.guidance,
+            "model_path": self.settings.model_path,
+            "image_paths": list(job.reference_paths),
             "output_path": str(self.drafts_dir / f"{job.id}.png"),
             "simulate": job.simulate,
         }, ""

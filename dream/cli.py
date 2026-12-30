@@ -195,8 +195,13 @@ def cmd_serve(args) -> int:
         worker_script=Path(__file__).parent / "mflux_upscale_worker.py",
         kill_after=5.0,  # it has no step at which it could notice a cancel
     )
+    reference_worker = WorkerLauncher(
+        settings.mflux_python,
+        worker_script=Path(__file__).parent / "mflux_reference_worker.py",
+    )
     engine = DreamEngine(
-        settings, omlx=omlx, worker=worker, prompt_writer=prompt_writer, upscaler=upscaler
+        settings, omlx=omlx, worker=worker, prompt_writer=prompt_writer,
+        upscaler=upscaler, reference_worker=reference_worker
     )
     # Prune unsaved drafts older than the retention window (0 = never).
     if settings.draft_retention_days > 0:
