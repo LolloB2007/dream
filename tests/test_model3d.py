@@ -193,7 +193,7 @@ def test_a_restart_keeps_a_queued_3d_job(engine, settings, img_file):
 # -- engine: validation -------------------------------------------------------
 
 
-def test_model3d_needs_exactly_one_input(engine, img_file, source):
+def test_model3d_needs_exactly_one_input(engine, img_file, source):  # proveit: intended - the test asserts via pytest.raises exception checks, which the assertionless-test heuristic does not count
     with pytest.raises(DreamError, match="needs an image path"):
         engine.model3d()
     with pytest.raises(DreamError, match="exactly one input"):
