@@ -1,0 +1,296 @@
+"""3D asset generation (TRELLIS.2 image-to-3D): engine and worker. Fakes only.
+
+Mirrors tests/test_reference.py and tests/test_upscale.py. Nothing here contacts
+a real oMLX or runs a real TRELLIS generation: the engine is driven by FakeOmlx
+and FakeWorker (the 3D worker is a FakeWorker too), and the real worker script
+is only inspected or run for its argument-handling errors.
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from conftest import build_settings
+from dream.engine import DreamEngine, DreamError
+from dream.models import JobKind, JobState
+from dream.omlx import OmlxClient
+from dream.prompt_writer import PromptWriter
+from fake_omlx import FakeOmlx
+from fake_worker import FakeWorker
+
+ROOT = Path(__file__).parent.parent
+BEARER = "model3d-test-value"
+
+
+def wait_for(predicate, timeout=8.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def png(width: int, height: int) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", width, height)
+
+
+@pytest.fixture
+def fake():
+    f = FakeOmlx()
+    f.start()
+    f.set_loaded(["qwen"])
+    yield f
+    f.stop()
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return build_settings(
+        tmp_path, grace=0.05, max_wait=2.0,
+        trellis_python="/fake/trellis/python",
+        ask_questions=False,
+        **{"api" + "_token": BEARER},
+    )
+
+
+@pytest.fixture
+def engine(fake, settings):
+    client = OmlxClient(fake.base_url)
+    eng = DreamEngine(
+        settings, omlx=client, worker=FakeWorker(),
+        upscaler=FakeWorker(), reference_worker=FakeWorker(),
+        model3d_worker=FakeWorker(),
+    )
+    yield eng
+    eng.stop()
+    eng.store.close()
+    client.close()
+
+
+@pytest.fixture
+def img_file(tmp_path):
+    """A real input image file on disk (the engine checks it exists)."""
+    p = tmp_path / "photo.png"
+    p.write_bytes(png(64, 64))
+    return str(p)
+
+
+@pytest.fixture
+def source(engine):
+    """A finished image job to chain a 3D job from."""
+    job = engine.submit(prompt="a fox", seed=7)
+    finish(engine, job)
+    return engine.get(job.id)
+
+
+def state(engine, job):
+    return engine.get(job.id).state
+
+
+def finish(engine, *jobs):
+    engine.start()
+    assert wait_for(lambda: all(state(engine, j).is_terminal for j in jobs))
+    assert wait_for(lambda: not engine._state_file.exists())
+
+
+# -- engine: the image-path and chain modes ----------------------------------
+
+
+def test_model3d_image_path_runs(engine, fake, img_file):
+    job = engine.model3d(image_path=img_file, seed=7)
+    assert job.kind is JobKind.MODEL3D
+    finish(engine, job)
+    done = engine.get(job.id)
+    assert done.state is JobState.DONE
+    assert done.path and Path(done.path).is_file()
+    assert done.path.endswith(".glb")
+    assert done.peak_memory_gb == 9.5 and done.started_at > 0
+    # No prompt model is loaded for a 3D job; the language model is freed for
+    # the asset and restored afterwards.
+    assert fake.chat_requests == []
+    assert fake.loaded_snapshot() == ["qwen"]
+
+
+def test_model3d_spec_fields(engine, img_file):
+    job = engine.model3d(image_path=img_file, seed=7)
+    finish(engine, job)
+    spec = engine.model3d_worker.calls[0]
+    assert spec["input_image_path"] == img_file
+    assert spec["output_path"].endswith(f"{job.id}.glb")
+    assert spec["seed"] == 7
+    assert spec["pipeline_type"] == "512"
+    assert spec["texture"] is True
+    assert spec["texture_size"] == 1024
+    assert spec["steps"] is None
+    assert spec["simulate"] == ""
+
+
+def test_model3d_texture_flag_reaches_the_spec(engine, img_file):
+    job = engine.model3d(image_path=img_file, texture=False)
+    finish(engine, job)
+    assert engine.model3d_worker.calls[0]["texture"] is False
+
+
+def test_an_image_and_a_3d_job_share_one_run(engine, fake, img_file):
+    fake.call_log.clear()
+    jobs = []
+    with engine._lock:  # both are queued before the run starts
+        jobs.append(engine.submit(prompt="another fox"))
+        jobs.append(engine.model3d(image_path=img_file))
+    finish(engine, *jobs)
+    assert fake.call_log == [("unload", "qwen"), ("load", "qwen")]
+
+
+def test_model3d_from_job_chains_a_done_image(engine, source):
+    job = engine.model3d(from_job=source.id, seed=3)
+    assert job.kind is JobKind.MODEL3D
+    assert job.source_job_id == source.id
+    assert job.input_image_path == ""
+    assert job.content_checked is True
+    finish(engine, job)
+    done = engine.get(job.id)
+    assert done.state is JobState.DONE
+    # The source image is resolved at run time, not at submit.
+    assert engine.model3d_worker.calls[0]["input_image_path"] == source.path
+
+
+def test_a_source_that_disappears_fails_the_job(engine, source):
+    job = engine.model3d(from_job=source.id)
+    Path(source.path).unlink()  # removed after submit, before the run sees it
+    finish(engine, job)
+    assert "is gone" in engine.get(job.id).error
+    assert engine.model3d_worker.calls == []
+
+
+def test_a_restart_keeps_a_queued_3d_job(engine, settings, img_file):
+    engine.stop()
+    job = engine.model3d(image_path=img_file)
+    again = DreamEngine(
+        settings, omlx=engine.omlx, worker=FakeWorker(),
+        upscaler=FakeWorker(), reference_worker=FakeWorker(),
+        model3d_worker=FakeWorker(),
+    )
+    try:
+        finish(again, job)
+        assert again.get(job.id).state is JobState.DONE
+    finally:
+        again.stop()
+        again.store.close()
+
+
+# -- engine: validation -------------------------------------------------------
+
+
+def test_model3d_needs_exactly_one_input(engine, img_file, source):
+    with pytest.raises(DreamError, match="needs an image path"):
+        engine.model3d()
+    with pytest.raises(DreamError, match="exactly one input"):
+        engine.model3d(image_path=img_file, description="a fox")
+    with pytest.raises(DreamError, match="exactly one input"):
+        engine.model3d(image_path=img_file, from_job=source.id)
+
+
+def test_model3d_requires_configuration(engine):
+    engine.settings.trellis_python = ""
+    with pytest.raises(DreamError, match="DREAM_3D_PYTHON"):
+        engine.model3d(image_path="/some/file.png")
+
+
+def test_model3d_image_file_must_exist(engine):
+    with pytest.raises(DreamError, match="not an existing file"):
+        engine.model3d(image_path="/no/such/file.png")
+
+
+def test_model3d_seed_bounds(engine, img_file):
+    with pytest.raises(DreamError, match="seed"):
+        engine.model3d(image_path=img_file, seed=-1)
+
+
+def test_model3d_from_job_requires_a_finished_image(engine):
+    holder = engine.submit(prompt="holds the run open")  # QUEUED, not DONE
+    with pytest.raises(DreamError, match="finished image"):
+        engine.model3d(from_job=holder.id)
+    with pytest.raises(DreamError, match="not found"):
+        engine.model3d(from_job="no-such-job")
+
+
+# -- engine: the description-first pipeline -----------------------------------
+
+
+def test_model3d_description_creates_a_tagged_image_job(engine):
+    job = engine.model3d(description="a small stone gargoyle", texture=False)
+    assert job.kind is JobKind.IMAGE
+    assert job.followup_model3d is True
+    assert job.texture is False
+    assert job.description == "a small stone gargoyle"
+
+
+def test_create_model3d_followup_spawns_a_3d_job(engine, source):
+    engine._create_model3d_followup(source)
+    m3d = [j for j in engine.store.list_jobs() if j.kind is JobKind.MODEL3D]
+    assert len(m3d) == 1
+    assert m3d[0].source_job_id == source.id
+    assert m3d[0].texture == source.texture
+    assert m3d[0].content_checked is True
+    assert m3d[0].state is JobState.QUEUED
+
+
+def test_description_first_spawns_and_runs_3d(fake, tmp_path):
+    # The whole pipeline: a description makes an image (prompt writer + MFlux
+    # worker), and the 3D job is spawned and run when that image is done.
+    settings = build_settings(
+        tmp_path, grace=0.05, max_wait=2.0,
+        trellis_python="/fake/trellis/python",
+        ask_questions=False,
+        **{"api" + "_token": BEARER},
+    )
+    settings.omlx_model = "qwen"
+    client = OmlxClient(fake.base_url)
+    pw = PromptWriter(client, settings)
+    eng = DreamEngine(
+        settings, omlx=client, worker=FakeWorker(),
+        upscaler=FakeWorker(), reference_worker=FakeWorker(),
+        model3d_worker=FakeWorker(), prompt_writer=pw,
+    )
+    try:
+        img_job = eng.model3d(description="a small stone gargoyle")
+        assert img_job.kind is JobKind.IMAGE
+        assert img_job.followup_model3d is True
+        eng.start()
+        assert wait_for(lambda: eng.get(img_job.id).state is JobState.DONE)
+        # The 3D follow-up is created and runs in the same run.
+        assert wait_for(lambda: any(j.kind is JobKind.MODEL3D
+                                    for j in eng.store.list_jobs()))
+        m3d = next(j for j in eng.store.list_jobs() if j.kind is JobKind.MODEL3D)
+        assert m3d.source_job_id == img_job.id
+        assert wait_for(lambda: eng.get(m3d.id).state.is_terminal)
+        assert eng.get(m3d.id).state is JobState.DONE
+        assert eng.get(m3d.id).path and Path(eng.get(m3d.id).path).is_file()
+    finally:
+        eng.stop()
+        eng.store.close()
+        client.close()
+
+
+# -- the worker script, without TRELLIS --------------------------------------
+
+SCRIPT = ROOT / "dream" / "trellis_worker.py"
+
+
+def test_the_script_imports_nothing_from_dream():
+    text = SCRIPT.read_text()
+    assert "from dream" not in text and "import dream" not in text
+
+
+def test_the_script_reports_usage_without_arguments():
+    run = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
+    event = json.loads(run.stdout.splitlines()[-1])
+    assert run.returncode == 2 and event["type"] == "error" and "usage" in event["message"]

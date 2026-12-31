@@ -73,7 +73,9 @@ MAX_FACTOR = 4
 MAX_REFERENCES = 10
 
 # How a worker is recognised by its command line after a crash.
-WORKER_SCRIPTS = ("mflux_worker", "mflux_upscale_worker", "mflux_reference_worker")
+WORKER_SCRIPTS = (
+    "mflux_worker", "mflux_upscale_worker", "mflux_reference_worker", "trellis_worker"
+)
 
 # How often the processing thread polls oMLX and the worker. Kept small so the
 # memory tests run fast; the real service could raise it via settings later.
@@ -139,6 +141,7 @@ class DreamEngine:
         prompt_writer=None,
         upscaler=None,
         reference_worker=None,
+        model3d_worker=None,
     ):
         self.settings = settings
         self.store = store or JobStore(settings.state_dir / "dream.db")
@@ -150,6 +153,7 @@ class DreamEngine:
         self.worker = worker
         self.upscaler = upscaler
         self.reference_worker = reference_worker
+        self.model3d_worker = model3d_worker
         self.prompt_writer = prompt_writer
         self._queue: deque[str] = deque()
         # A Condition (not a plain Lock) so the processing thread can wait for
@@ -384,6 +388,90 @@ class DreamEngine:
             self.store.insert(job)
             self._run_hook(job)
             return job
+        return self._enqueue(job)
+
+    def model3d(
+        self,
+        *,
+        image_path: str = "",
+        from_job: str = "",
+        description: str = "",
+        texture: bool = True,
+        seed: int | None = None,
+        simulate: str = "",
+    ) -> Job:
+        """Enqueue a 3D asset job (TRELLIS.2 image-to-3D).
+
+        Exactly one input: an image file path, a finished Dream image job to
+        chain from, or a description. A description starts the description-first
+        pipeline: a normal image job is created (prompt writer, question round,
+        content rule, MFlux worker) tagged to spawn this 3D job when the image
+        is done. The input image is not judged by the content rule (no vision
+        model is loaded); a description's text is judged through the image job.
+        """
+        given = [bool(image_path), bool(from_job), bool(description)]
+        if not any(given):
+            raise DreamError(
+                "a 3D job needs an image path, a source job, or a description"
+            )
+        if sum(given) > 1:
+            raise DreamError(
+                "a 3D job takes exactly one input: an image path, a source "
+                "job, or a description"
+            )
+        if not self.settings.trellis_python:
+            raise DreamError(
+                "3D generation is not configured; set DREAM_3D_PYTHON in .env"
+            )
+        if seed is not None and not 0 <= seed < 2**63:
+            raise DreamError(
+                f"seed must be a non-negative integer below 2**63, got {seed}"
+            )
+        if seed is None:
+            seed = _random_seed()
+
+        # Description-first: a normal image job that spawns the 3D job when the
+        # image is DONE. The whole description path runs for it.
+        if description:
+            return self._create_job(
+                description=description,
+                seed=seed,
+                followup_model3d=True,
+                texture=texture,
+                simulate=simulate,
+            )
+
+        now = time.time()
+        if image_path:
+            if not Path(image_path).is_file():
+                raise DreamError(f"the image {image_path} is not an existing file")
+            input_image_path, source_job_id = str(image_path), ""
+        else:  # from_job: chain from a finished image job.
+            src = self.store.get(from_job)
+            if src is None:
+                raise DreamError(f"job {from_job} not found")
+            if (src.state is not JobState.DONE or not src.path
+                    or not Path(src.path).is_file()):
+                raise DreamError(
+                    f"job {from_job} is not a finished image with a file"
+                )
+            input_image_path, source_job_id = "", from_job
+
+        job = Job(
+            id=uuid.uuid4().hex,
+            created_at=now,
+            updated_at=now,
+            state=JobState.QUEUED,
+            mode="model3d",
+            kind=JobKind.MODEL3D,
+            seed=seed,
+            texture=texture,
+            asset_format="glb",
+            input_image_path=input_image_path,
+            source_job_id=source_job_id,
+            content_checked=True,  # no text to judge; a chained source passed
+            simulate=simulate,
+        )
         return self._enqueue(job)
 
     def cancel(self, job_id: str) -> bool:
@@ -752,6 +840,9 @@ class DreamEngine:
         if job.kind is JobKind.REFERENCE:
             # The prompt is the user's own instruction and the content rule
             # checked it at submit; reference jobs load no prompt model.
+            return False
+        if job.kind is JobKind.MODEL3D:
+            # A 3D job is image-to-3D; it loads no prompt model.
             return False
         if not job.prompt:
             return True
@@ -1364,6 +1455,12 @@ class DreamEngine:
             if problem:
                 self._fail_job(job.id, problem)
                 return
+        elif job.kind is JobKind.MODEL3D:
+            worker = self.model3d_worker
+            spec, problem = self._build_model3d_spec(job)
+            if problem:
+                self._fail_job(job.id, problem)
+                return
         else:
             worker, spec = self.worker, self._build_spec(job)
         job.state = JobState.GENERATING
@@ -1433,6 +1530,9 @@ class DreamEngine:
         current.updated_at = time.time()
         if self.store.update_if_active(current):
             self._run_hook(current)
+            if (current.state is JobState.DONE and current.followup_model3d
+                    and current.kind is JobKind.IMAGE):
+                self._create_model3d_followup(current)
 
     def _build_spec(self, job: Job) -> dict:
         m = self.settings.mode(job.mode)
@@ -1494,6 +1594,58 @@ class DreamEngine:
             "output_path": str(self.drafts_dir / f"{job.id}.png"),
             "simulate": job.simulate,
         }, ""
+
+    def _build_model3d_spec(self, job: Job) -> tuple[dict, str]:
+        """The 3D worker's spec, or the reason there is none.
+
+        The source image is looked up now, not at submit: saving the source
+        moves its file. v1 parameters are constants (pipeline 512, texture
+        size 1024, sampler steps = the pipeline's default).
+        """
+        if job.input_image_path:
+            src = job.input_image_path
+            if not Path(src).is_file():
+                return {}, f"the image {src} is gone"
+        else:
+            src_job = self.store.get(job.source_job_id)
+            if src_job is None or not src_job.path or not Path(src_job.path).is_file():
+                return {}, f"the image of job {job.source_job_id} is gone"
+            src = src_job.path
+        return {
+            "input_image_path": src,
+            "output_path": str(self.drafts_dir / f"{job.id}.glb"),
+            "seed": job.seed,
+            "steps": None,
+            "pipeline_type": "512",
+            "texture": job.texture,
+            "texture_size": 1024,
+            "simulate": job.simulate,
+        }, ""
+
+    def _create_model3d_followup(self, image_job: Job) -> None:
+        """Spawn the 3D job a description-first image job was tagged for.
+
+        Called when the image job reaches DONE, so the 3D job's source is
+        already finished and it is immediately eligible for the run loop.
+        """
+        now = time.time()
+        job3d = Job(
+            id=uuid.uuid4().hex,
+            created_at=now,
+            updated_at=now,
+            state=JobState.QUEUED,
+            mode="model3d",
+            kind=JobKind.MODEL3D,
+            seed=_random_seed(),
+            texture=image_job.texture,
+            asset_format="glb",
+            source_job_id=image_job.id,
+            content_checked=True,  # the source image passed the rule
+        )
+        self.store.insert(job3d)
+        with self._lock:
+            self._queue.append(job3d.id)
+            self._lock.notify()
 
     def _fail_job(self, job_id: str, reason: str) -> None:
         job = self.store.get(job_id)
@@ -1577,6 +1729,8 @@ class DreamEngine:
         edit_base_prompt: str = "",
         edit_instruction: str = "",
         source_job_id: str = "",
+        followup_model3d: bool = False,
+        texture: bool = True,
         simulate: str = "",
     ) -> Job:
         m = self.settings.mode(mode)
@@ -1620,6 +1774,8 @@ class DreamEngine:
             path="",
             error="",
             source_job_id=source_job_id,
+            followup_model3d=followup_model3d,
+            texture=texture,
             simulate=simulate,
         )
         if content_rule.check(self._rule_texts(job), job.negative_prompt) is Verdict.REFUSE:
