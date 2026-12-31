@@ -33,12 +33,13 @@ class JobState(str, enum.Enum):
 
 
 class JobKind(str, enum.Enum):
-    """What a job makes: a new image, a larger version of one, or a new image
-    guided by reference images."""
+    """What a job makes: a new image, a larger version of one, a new image
+    guided by reference images, or a 3D asset."""
 
     IMAGE = "image"
     UPSCALE = "upscale"
     REFERENCE = "reference"
+    MODEL3D = "model3d"
 
 
 @dataclass
@@ -105,3 +106,15 @@ class Job:
     # Reference image file paths for a reference job (first is the edit
     # source). Empty for other kinds.
     reference_paths: list[str] = field(default_factory=list)
+    # --- 3D asset jobs (JobKind.MODEL3D) ---
+    # A direct input image file (image-path mode). Empty for chaining and
+    # description-first jobs, which resolve the source image from
+    # source_job_id at run time.
+    input_image_path: str = ""
+    # Output format; v1 is glb only.
+    asset_format: str = "glb"
+    # Full PBR texture bake, on by default; --no-texture clears it.
+    texture: bool = True
+    # On an IMAGE job: spawn a MODEL3D job when this image reaches DONE
+    # (the description-first pipeline). False for every other job.
+    followup_model3d: bool = False

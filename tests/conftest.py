@@ -26,6 +26,7 @@ def build_settings(
     omlx_api_key: str = "",
     prompt_model: str = "",
     upscale_model: str = "",
+    trellis_python: str = "",
     ask_questions: bool = True,
 ) -> Settings:
     """Build a :class:`Settings` for tests.
@@ -40,6 +41,7 @@ def build_settings(
         "omlx_model": "",
         "prompt_model": prompt_model,
         "upscale_model": upscale_model,
+        "trellis_python": trellis_python,
         "api_port": 1,
         "mflux_python": "/usr/bin/false",  # never executed in these tests
         "model_path": "",

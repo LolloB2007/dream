@@ -235,3 +235,34 @@ def test_ask_questions_defaults_and_overrides(tmp_path):
     s = load_settings(env_file=env_file, config_file=config_file)
     assert s.prompt_writer.ask_questions is False
     assert s.prompt_writer.ask_system_prompt == "ask me things"
+
+
+def test_trellis_python_setting(tmp_path, monkeypatch):
+    # DREAM_3D_PYTHON is optional (3D is a separate engine). When set it lands
+    # in Settings.trellis_python; when absent or empty the field is "". The
+    # process environment overrides the .env file like every other key.
+    env_file, config_file = _write(
+        tmp_path, env=MINIMAL_ENV + "DREAM_3D_PYTHON=/opt/trellis/.venv/bin/python\n"
+    )
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.trellis_python == "/opt/trellis/.venv/bin/python"
+
+    # Absent -> ""
+    env_file, config_file = _write(tmp_path)
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.trellis_python == ""
+
+    # Empty -> ""
+    env_file, config_file = _write(
+        tmp_path, env=MINIMAL_ENV + "DREAM_3D_PYTHON=\n"
+    )
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.trellis_python == ""
+
+    # The process environment wins over the .env file.
+    monkeypatch.setenv("DREAM_3D_PYTHON", "/env/trellis/bin/python")
+    env_file, config_file = _write(
+        tmp_path, env=MINIMAL_ENV + "DREAM_3D_PYTHON=/file/trellis/bin/python\n"
+    )
+    s = load_settings(env_file=env_file, config_file=config_file)
+    assert s.trellis_python == "/env/trellis/bin/python"

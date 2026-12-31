@@ -49,7 +49,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     questions       TEXT NOT NULL DEFAULT '',
     answers         TEXT NOT NULL DEFAULT '',
     questions_asked INTEGER NOT NULL DEFAULT 0,
-    reference_paths TEXT NOT NULL DEFAULT ''
+    reference_paths TEXT NOT NULL DEFAULT '',
+    input_image_path TEXT NOT NULL DEFAULT '',
+    asset_format TEXT NOT NULL DEFAULT 'glb',
+    texture INTEGER NOT NULL DEFAULT 1,
+    followup_model3d INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC);
 """
@@ -66,6 +70,10 @@ _ADDED_COLUMNS = {
     "answers": "TEXT NOT NULL DEFAULT ''",
     "questions_asked": "INTEGER NOT NULL DEFAULT 0",
     "reference_paths": "TEXT NOT NULL DEFAULT ''",
+    "input_image_path": "TEXT NOT NULL DEFAULT ''",
+    "asset_format": "TEXT NOT NULL DEFAULT 'glb'",
+    "texture": "INTEGER NOT NULL DEFAULT 1",
+    "followup_model3d": "INTEGER NOT NULL DEFAULT 0",
 }
 
 # Column order used for INSERT/UPDATE and for row -> Job mapping.
@@ -100,6 +108,10 @@ _COLUMNS = (
     "answers",
     "questions_asked",
     "reference_paths",
+    "input_image_path",
+    "asset_format",
+    "texture",
+    "followup_model3d",
 )
 
 
@@ -152,6 +164,10 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         answers=_decode_list(row["answers"]),
         questions_asked=bool(row["questions_asked"]),
         reference_paths=_decode_list(row["reference_paths"]),
+        input_image_path=row["input_image_path"],
+        asset_format=row["asset_format"],
+        texture=bool(row["texture"]),
+        followup_model3d=bool(row["followup_model3d"]),
     )
 
 
@@ -310,7 +326,10 @@ class JobStore:
                 value = value.value if isinstance(value, JobState) else value
             elif col == "kind":
                 value = JobKind(value).value
-            elif col in ("saved", "content_checked", "questions_asked"):
+            elif col in (
+                "saved", "content_checked", "questions_asked",
+                "texture", "followup_model3d",
+            ):
                 value = 1 if value else 0
             elif col in ("questions", "answers", "reference_paths"):
                 value = json.dumps(value)

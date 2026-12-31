@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from dream.models import Job, JobState
+from dream.models import Job, JobKind, JobState
 from dream.storage import JobStore
 
 
@@ -218,5 +218,85 @@ def test_legacy_database_gains_question_columns(tmp_path: Path) -> None:
         got.questions_asked = True
         assert store.update_if_active(got)
         assert store.get("old").questions == ["palette?"]
+    finally:
+        store.close()
+
+
+def test_model3d_fields_round_trip(store: JobStore) -> None:
+    store.insert(make_job(
+        "m3d",
+        kind=JobKind.MODEL3D,
+        input_image_path="/tmp/photo.png",
+        asset_format="glb",
+        texture=True,
+    ))
+    got = store.get("m3d")
+    assert got is not None
+    assert got.kind == JobKind.MODEL3D
+    assert got.input_image_path == "/tmp/photo.png"
+    assert got.asset_format == "glb"
+    assert got.texture is True
+
+
+def test_texture_defaults_true_and_round_trips(store: JobStore) -> None:
+    # A job that does not set texture gets the 3D default (True); the boolean
+    # survives the round trip in both directions.
+    store.insert(make_job("t1"))
+    store.insert(make_job("t2", texture=False))
+    assert store.get("t1").texture is True
+    assert store.get("t2").texture is False
+
+
+def test_followup_model3d_round_trips(store: JobStore) -> None:
+    store.insert(make_job("img", followup_model3d=True))
+    assert store.get("img").followup_model3d is True
+    # Default is False for ordinary jobs.
+    store.insert(make_job("plain"))
+    assert store.get("plain").followup_model3d is False
+
+
+def test_legacy_database_gains_model3d_columns(tmp_path: Path) -> None:
+    import sqlite3
+    db = tmp_path / "legacy3d.db"
+    conn = sqlite3.connect(str(db))
+    # The schema as it existed before the 3D columns were added (no
+    # reference_paths either, to exercise both migrations at once).
+    conn.execute(
+        "CREATE TABLE jobs ("
+        "id TEXT PRIMARY KEY, created_at REAL NOT NULL, updated_at REAL NOT NULL,"
+        " state TEXT NOT NULL, mode TEXT NOT NULL,"
+        " prompt TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',"
+        " edit_base_prompt TEXT NOT NULL DEFAULT '',"
+        " edit_instruction TEXT NOT NULL DEFAULT '',"
+        " negative_prompt TEXT NOT NULL DEFAULT '',"
+        " seed INTEGER NOT NULL DEFAULT 0, width INTEGER NOT NULL DEFAULT 0,"
+        " height INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0,"
+        " path TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',"
+        " source_job_id TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0,"
+        " total_steps INTEGER NOT NULL DEFAULT 0, eta_seconds REAL NOT NULL DEFAULT 0.0,"
+        " simulate TEXT NOT NULL DEFAULT '', content_checked INTEGER NOT NULL DEFAULT 0,"
+        " kind TEXT NOT NULL DEFAULT 'image', factor INTEGER NOT NULL DEFAULT 0,"
+        " started_at REAL NOT NULL DEFAULT 0.0, peak_memory_gb REAL NOT NULL DEFAULT 0.0)")
+    conn.execute(
+        "INSERT INTO jobs (id, created_at, updated_at, state, mode)"
+        " VALUES ('old3d', 1.0, 1.0, 'queued', 'draft')")
+    conn.commit()
+    conn.close()
+
+    store = JobStore(db)  # ALTERs in reference_paths + the 3D columns
+    try:
+        got = store.get("old3d")
+        assert got is not None
+        assert got.input_image_path == ""
+        assert got.asset_format == "glb"
+        assert got.texture is True          # INTEGER DEFAULT 1 -> True
+        assert got.followup_model3d is False
+        # Fully writable through the migrated schema.
+        got.texture = False
+        got.followup_model3d = True
+        assert store.update_if_active(got)
+        reloaded = store.get("old3d")
+        assert reloaded.texture is False
+        assert reloaded.followup_model3d is True
     finally:
         store.close()
