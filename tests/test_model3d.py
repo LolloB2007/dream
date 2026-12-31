@@ -8,6 +8,7 @@ is only inspected or run for its argument-handling errors.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import struct
 import subprocess
@@ -380,3 +381,44 @@ def test_api_client_model3d_posts_the_body(monkeypatch):
     assert captured == {"method": "POST", "url": "http://dream.test/model3d",
                         "json": {"image_path": "/x.png", "texture": False}}
     assert result["job_id"] == "new"
+
+
+# -- the MCP server ----------------------------------------------------------
+
+
+class _McpClient:
+    """A fake ApiClient that records model3d calls."""
+
+    def __init__(self):
+        self.calls = []
+
+    def model3d(self, **fields):
+        self.calls.append(fields)
+        return {"job_id": "new3d"}
+
+
+def test_mcp_generate_3d_model():
+    from dream.mcp_server import create_server
+
+    client = _McpClient()
+    server = create_server(client)
+    tool = next(t for t in asyncio.run(server.list_tools())
+                if t.name == "generate_3d_model")
+    assert "end your turn" in tool.description
+    assert "TRELLIS.2" in tool.description
+    res = asyncio.run(server.call_tool("generate_3d_model", {"image_path": "/x.png"}))
+    assert json.loads(res.content[0].text) == {"job_id": "new3d"}
+    assert client.calls == [{"image_path": "/x.png", "from_job": "",
+                             "description": "", "texture": True}]
+
+
+def test_mcp_generate_3d_model_guards():
+    from dream.mcp_server import create_server
+
+    client = _McpClient()
+    server = create_server(client)
+    # No input, and two inputs, are structured errors and never reach the API.
+    for args in ({}, {"image_path": "/x.png", "description": "a fox"}):
+        res = asyncio.run(server.call_tool("generate_3d_model", args))
+        assert "error" in json.loads(res.content[0].text)
+    assert client.calls == []

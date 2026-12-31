@@ -46,6 +46,18 @@ REFERENCE_DESCRIPTION = (
 )
 
 
+MODEL3D_DESCRIPTION = (
+    "Generate a 3D asset (a textured GLB) with TRELLIS.2, from exactly one "
+    "input: an image file path (image_path), a finished Dream image job to "
+    "chain from (from_job), or a plain-language description (description). A "
+    "description creates an image job first; the 3D asset follows when that "
+    "image is done. texture=False skips the texture bake for a fast "
+    "geometry-only draft. Returns a job id immediately. IMPORTANT: end your "
+    "turn right away and check the job later with get_job — your own model is "
+    "about to be unloaded to free memory."
+)
+
+
 def _call(fn, *args, **kwargs):
     """Run a client call, turning an API error into a structured result."""
     try:
@@ -58,10 +70,11 @@ def create_server(client: ApiClient) -> MCPServer:
     server = MCPServer(
         "dream",
         instructions=(
-            "Dream generates images with MFlux on this Mac. Submit a job with "
-            "generate_image and check it later with get_job; never wait for the "
-            "image in the same turn. A description job may pause waiting_input "
-            "with preference questions; ask the user and answer them with "
+            "Dream generates images with MFlux and 3D assets with TRELLIS.2 on "
+            "this Mac. Submit a job with generate_image (or generate_3d_model) "
+            "and check it later with get_job; never wait for the image in the "
+            "same turn. A description job may pause waiting_input with "
+            "preference questions; ask the user and answer them with "
             "answer_job."
         ),
     )
@@ -135,6 +148,17 @@ def create_server(client: ApiClient) -> MCPServer:
         if not reference_paths:
             return {"error": "provide at least one reference image path"}
         return _call(client.reference, prompt=prompt, reference_paths=reference_paths)
+
+    @server.tool(name="generate_3d_model", description=MODEL3D_DESCRIPTION)
+    def generate_3d_model(image_path: str = "", from_job: str = "",
+                          description: str = "", texture: bool = True) -> dict:
+        given = [bool(image_path), bool(from_job), bool(description)]
+        if not any(given):
+            return {"error": "provide an image_path, a from_job or a description"}
+        if sum(given) > 1:
+            return {"error": "provide exactly one input: image_path, from_job or description"}
+        return _call(client.model3d, image_path=image_path, from_job=from_job,
+                     description=description, texture=texture)
 
     return server
 
