@@ -167,6 +167,9 @@ class ApiClient:
     def reference(self, **fields) -> dict:
         return self._request("POST", "/reference", json=fields)
 
+    def model3d(self, **fields) -> dict:
+        return self._request("POST", "/model3d", json=fields)
+
     def delete(self, job_id: str) -> dict:
         return self._request("DELETE", f"/jobs/{job_id}")
 
@@ -437,6 +440,24 @@ def cmd_reference(args) -> int:
     return 0
 
 
+def cmd_model3d(args) -> int:
+    client = _client(args)
+    fields: dict = {"texture": not args.no_texture}
+    if args.image:
+        fields["image_path"] = args.image
+    elif args.from_job:
+        fields["from_job"] = args.from_job
+    else:  # the mutually exclusive group guarantees exactly one input
+        fields["description"] = args.description
+    if args.seed is not None:
+        fields["seed"] = args.seed
+    print(client.model3d(**fields)["job_id"])
+    if args.description:
+        print("an image job is created first; the 3D asset follows when it is done",
+              file=sys.stderr)
+    return 0
+
+
 def cmd_cancel(args) -> int:
     client = _client(args)
     client.cancel(args.job_id)
@@ -508,6 +529,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--width", type=int, default=None)
     p.add_argument("--height", type=int, default=None)
 
+    p = sub.add_parser("model3d", help="generate a 3D asset (GLB) from an image")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--image", metavar="PATH",
+                       help="an image file to convert to a 3D asset")
+    group.add_argument("--from-job", metavar="ID",
+                       help="a finished Dream image job to chain from")
+    group.add_argument("--description", metavar="TEXT",
+                       help="a description (an image job is made first, then the 3D asset)")
+    p.add_argument("--no-texture", action="store_true",
+                   help="skip the texture bake (a fast geometry-only draft)")
+    p.add_argument("--seed", type=int, default=None)
+
     p = sub.add_parser("cancel", help="cancel a queued or generating job")
     p.add_argument("job_id")
 
@@ -532,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
         "save": cmd_save,
         "upscale": cmd_upscale,
         "reference": cmd_reference,
+        "model3d": cmd_model3d,
         "cancel": cmd_cancel,
         "answer": cmd_answer,
     }

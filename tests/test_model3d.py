@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from conftest import build_settings
+from dream import cli
 from dream.api import create_app
 from dream.engine import DreamEngine, DreamError
 from dream.models import JobKind, JobState
@@ -327,3 +328,55 @@ def test_api_model3d_bad_input(api, engine):
     engine.settings.trellis_python = ""
     reply = api.post("/model3d", json={"image_path": "/x.png"})
     assert reply.status_code == 400 and "DREAM_3D_PYTHON" in reply.text
+
+
+# -- the command line ---------------------------------------------------------
+
+
+def test_command_line_model3d(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(
+        cli.ApiClient, "model3d", lambda self, **kw: calls.append(kw) or {"job_id": "new"}
+    )
+    assert cli.main(["model3d", "--image", "/x.png", "--seed", "5"]) == 0
+    assert calls[-1] == {"texture": True, "image_path": "/x.png", "seed": 5}
+    assert cli.main(["model3d", "--from-job", "abc"]) == 0
+    assert calls[-1] == {"texture": True, "from_job": "abc"}
+    assert cli.main(["model3d", "--description", "a fox", "--no-texture"]) == 0
+    assert calls[-1] == {"texture": False, "description": "a fox"}
+    out, err = capsys.readouterr()
+    assert out == "new\nnew\nnew\n"
+    assert "image job is created first" in err
+
+
+def test_command_line_model3d_needs_exactly_one_input(monkeypatch):
+    monkeypatch.setattr(
+        cli.ApiClient, "model3d", lambda self, **kw: {"job_id": "new"}
+    )
+    with pytest.raises(SystemExit):  # argparse rejects two inputs ...
+        cli.main(["model3d", "--image", "/x.png", "--description", "a fox"])
+    with pytest.raises(SystemExit):  # ... and the absence of any.
+        cli.main(["model3d"])
+
+
+def test_api_client_model3d_posts_the_body(monkeypatch):
+    captured = {}
+
+    class Reply:
+        status_code = 202
+        text = '{"job_id": "new", "state": "queued"}'
+
+        def json(self):
+            return {"job_id": "new", "state": "queued"}
+
+    def fake_request(method, url, **kwargs):
+        captured.update(method=method, url=url, json=kwargs.get("json"))
+        return Reply()
+
+    monkeypatch.setattr(cli.httpx, "request", fake_request)
+    result = cli.ApiClient("http://dream.test", "token").model3d(
+        image_path="/x.png", texture=False
+    )
+    assert captured == {"method": "POST", "url": "http://dream.test/model3d",
+                        "json": {"image_path": "/x.png", "texture": False}}
+    assert result["job_id"] == "new"
