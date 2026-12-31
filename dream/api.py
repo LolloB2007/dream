@@ -53,6 +53,14 @@ class ReferenceRequest(BaseModel):
     height: int | None = None
 
 
+class Model3dRequest(BaseModel):
+    image_path: str = ""
+    from_job: str = ""
+    description: str = ""
+    texture: bool = True
+    seed: int | None = None
+
+
 class AnswerRequest(BaseModel):
     answers: list[str] = []
 
@@ -83,6 +91,10 @@ def _job_to_dict(job: Job) -> dict:
         "answers": job.answers,
         "questions_asked": job.questions_asked,
         "reference_paths": job.reference_paths,
+        "input_image_path": job.input_image_path,
+        "asset_format": job.asset_format,
+        "texture": job.texture,
+        "followup_model3d": job.followup_model3d,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -225,6 +237,20 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
                 seed=req.seed,
                 width=req.width,
                 height=req.height,
+            )
+        except (DreamError, SettingsError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"job_id": job.id, "state": job.state.value}
+
+    @app.post("/model3d", status_code=202, dependencies=auth)
+    def submit_model3d(req: Model3dRequest) -> dict:
+        try:
+            job = engine.model3d(
+                image_path=req.image_path,
+                from_job=req.from_job,
+                description=req.description,
+                texture=req.texture,
+                seed=req.seed,
             )
         except (DreamError, SettingsError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

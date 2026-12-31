@@ -16,8 +16,10 @@ import time
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from conftest import build_settings
+from dream.api import create_app
 from dream.engine import DreamEngine, DreamError
 from dream.models import JobKind, JobState
 from dream.omlx import OmlxClient
@@ -294,3 +296,34 @@ def test_the_script_reports_usage_without_arguments():
     run = subprocess.run([sys.executable, str(SCRIPT)], capture_output=True, text=True)
     event = json.loads(run.stdout.splitlines()[-1])
     assert run.returncode == 2 and event["type"] == "error" and "usage" in event["message"]
+
+
+# -- the HTTP API ------------------------------------------------------------
+
+
+@pytest.fixture
+def api(engine, settings):
+    return TestClient(create_app(engine, settings),
+                      headers={"Authorization": f"Bearer {BEARER}"})
+
+
+def test_api_model3d(api, engine, img_file):
+    reply = api.post("/model3d", json={"image_path": img_file, "seed": 5})
+    assert reply.status_code == 202
+    body = reply.json()
+    assert body["state"] == "queued"
+    job = api.get(f"/jobs/{body['job_id']}").json()
+    assert job["kind"] == "model3d"
+    assert job["input_image_path"] == img_file
+    assert job["asset_format"] == "glb"
+    assert job["texture"] is True
+    assert job["followup_model3d"] is False
+
+
+def test_api_model3d_bad_input(api, engine):
+    assert api.post("/model3d", json={}).status_code == 400
+    assert api.post("/model3d", json={"image_path": "/x.png",
+                                      "description": "a fox"}).status_code == 400
+    engine.settings.trellis_python = ""
+    reply = api.post("/model3d", json={"image_path": "/x.png"})
+    assert reply.status_code == 400 and "DREAM_3D_PYTHON" in reply.text
