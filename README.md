@@ -126,6 +126,7 @@ uv run dream watch <job_id>        # poll until the job finishes
 uv run dream list                  # recent jobs
 uv run dream upscale <job_id>      # a 2x larger version, as a new job (--factor 2-4)
 uv run dream reference --prompt "..." --reference <path> [--reference <path> ...]  # a new image guided by reference images (first is the edit source)
+uv run dream model3d --image <path>      # a 3D asset (GLB) from an image; also --from-job <id> or --description "..." (--no-texture for a fast draft)
 uv run dream save <job_id>         # move a finished draft to the output folder
 uv run dream cancel <job_id>
 uv run dream answer <job_id> <answer> ...  # answer a waiting job's questions
@@ -151,6 +152,7 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 | `/jobs/{id}/change` | POST | edit an earlier job's prompt with an instruction; the new job reuses its seed, size and mode (**experimental**, see below) |
 | `/jobs/{id}/upscale` | POST | make a larger version of a finished image (optional `factor`, 2 to 4); returns a new job id (202) |
 | `/reference` | POST | a new image guided by reference images (`prompt`, `reference_paths`, optional `seed`, `width`, `height`); returns a new job id (202) |
+| `/model3d` | POST | a 3D asset (GLB) from exactly one of `image_path`, `from_job` or `description` (optional `texture`, `seed`); returns a job id (202) |
 | `/jobs/{id}` | DELETE | delete the record and the draft file (refuses to delete saved images) |
 | `/health` | GET | liveness |
 
@@ -160,8 +162,8 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 uv run python -m dream.mcp_server
 ```
 
-A stdio MCP server exposing nine tools: `generate_image`, `get_job`,
-`list_jobs`, `cancel_job`, `save_image`, `change_image`, `upscale_image`, `answer_job`, `generate_from_reference`. It reads
+A stdio MCP server exposing ten tools: `generate_image`, `get_job`,
+`list_jobs`, `cancel_job`, `save_image`, `change_image`, `upscale_image`, `answer_job`, `generate_from_reference`, `generate_3d_model`. It reads
 `DREAM_API_URL` (or `DREAM_API_PORT`) and `DREAM_API_TOKEN` from the
 environment or `.env`.
 
@@ -215,6 +217,32 @@ your own instruction for the edit.
   edit pipeline loads a vision tower, so it uses more memory than txt2img.
 - Width and height must be multiples of 32 and at most 4096 pixels.
 
+## 3D assets
+
+`dream model3d` turns one image into a textured 3D asset (a GLB) with
+TRELLIS.2, run by the `trellis-silicon` Apple Silicon port. Set
+`DREAM_3D_PYTHON` to the trellis-silicon venv's Python; without it, 3D
+requests are refused. Exactly one input is required:
+
+- `--image <path>` — an image file on disk. It must exist and is only read.
+- `--from-job <id>` — a finished Dream image job to chain from.
+- `--description "..."` — a plain-language description. Dream makes an image
+  first (the normal description pipeline), and the 3D asset follows when that
+  image is done; the job id returned is the image job's.
+
+`--no-texture` skips the texture bake for a fast geometry-only draft. The
+asset is written as `<job-id>.glb` and saved like any other draft.
+
+- The input image is never judged by the content rule (it carries no text); a
+  `--description` is judged through the image job's normal path. This is the
+  same text-only policy as reference jobs, documented rather than hidden.
+- No prompt model is loaded for a 3D job; the chat LLM is freed for the asset
+  and restored afterwards, exactly like an image.
+- TRELLIS.2 generates in one blocking call, so there is no step count: `watch`
+  shows how long it has been running. A cancel cannot interrupt the generation
+  and is force-killed shortly after.
+- Pipeline 512, texture size 1024 and the sampler default are fixed in v1.
+
 ## Configuration
 
 `config.toml` (safe to commit):
@@ -233,6 +261,7 @@ your own instruction for the edit.
 that writes prompts; when empty, `DREAM_OMLX_MODEL` writes them),
 `DREAM_API_TOKEN`, `DREAM_API_PORT`, `DREAM_MFLUX_PYTHON`,
 `DREAM_MODEL_PATH`, `DREAM_TURBO_ADAPTER`, `DREAM_UPSCALE_MODEL` (optional),
+`DREAM_3D_PYTHON` (optional: the trellis-silicon venv's Python, for 3D assets),
 `DREAM_OUTPUT_DIR`,
 `DREAM_STATE_DIR`, `DREAM_HOOK`.
 

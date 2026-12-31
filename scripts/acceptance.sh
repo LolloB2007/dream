@@ -191,6 +191,9 @@ write_report() { # write_report VERDICT
     if [ -n "${UP_RESULT:-}" ]; then
       printf '\n## Upscale\n\n- Job id: %s\n- Result: %s\n' "${UP_ID:-<none>}" "$UP_RESULT"
     fi
+    if [ -n "${M3D_RESULT:-}" ]; then
+      printf '\n## 3D asset\n\n- Job id: %s\n- Result: %s\n' "${M3D_ID:-<none>}" "$M3D_RESULT"
+    fi
     printf '\n## Memory hand-off\n\n'
     printf 'Models loaded before the run:\n'
     list_or_none "$MODELS_BEFORE"
@@ -434,10 +437,58 @@ run_upscale() {
   fi
 }
 
+model3d_failed() { M3D_RESULT="FAIL — $1"; say "3d: $1"; }
+
+run_model3d() {
+  local source_id="$JOB_ID" m3d_json started path size
+  started=$SECONDS
+  m3d_json="$(dream_api POST /model3d "$(printf '{"from_job": "%s"}' "$source_id")")"
+  M3D_ID="$(printf '%s' "$m3d_json" | json_get job_id)"
+  if [ -z "$M3D_ID" ]; then
+    model3d_failed "the request was refused: $m3d_json"
+    return
+  fi
+  say "3D asset submitted: $M3D_ID"
+  JOB_ID="$M3D_ID" # an interrupt cancels this job now
+  local state="" m3deadline=$((SECONDS + JOB_TIMEOUT))
+  while :; do
+    m3d_json="$(dream_api GET "/jobs/$M3D_ID")"
+    state="$(printf '%s' "$m3d_json" | json_get state)"
+    case "$state" in done | failed | cancelled) break ;; esac
+    if [ "$SECONDS" -ge "$m3deadline" ]; then
+      dream_api POST "/jobs/$M3D_ID/cancel" >/dev/null 2>&1 || true
+      state="timeout"
+      break
+    fi
+    say "  ${state:-no answer}  $((SECONDS - started))s"
+    sleep "$POLL_SECONDS"
+  done
+  JOB_ID="$source_id"
+  if [ "$state" != "done" ]; then
+    model3d_failed "$state: $(printf '%s' "$m3d_json" | json_get error)"
+    return
+  fi
+  path="$(printf '%s' "$m3d_json" | json_get path)"
+  size="$(printf '%s' "$m3d_json" | json_get peak_memory_gb)"
+  if [ ! -f "$path" ]; then
+    model3d_failed "the GLB is missing: ${path:-<none>}"
+  else
+    M3D_RESULT="a $(wc -c <"$path" | tr -d ' ') byte GLB in $((SECONDS - started))s, peak memory ${size} GB"
+    say "3D: $M3D_RESULT"
+  fi
+}
+
 UP_ID="" UP_RESULT=""
+M3D_ID="" M3D_RESULT=""
 if [ "$J_STATE" = "done" ] && [ -f "$J_PATH" ] && [ -n "${DREAM_UPSCALE_MODEL:-}" ]; then
   if ask "upscale this image by 2 as well (loads the 9.3 GB SeedVR2 model)? [y/N]"; then
     run_upscale
+  fi
+fi
+
+if [ "$J_STATE" = "done" ] && [ -f "$J_PATH" ] && [ -n "${DREAM_3D_PYTHON:-}" ]; then
+  if ask "make a 3D asset from this image too (TRELLIS.2, a few minutes)? [y/N]"; then
+    run_model3d
   fi
 fi
 
@@ -481,6 +532,9 @@ if [ "$IMAGE_OK" -ne 1 ]; then
 fi
 case "$UP_RESULT" in
   FAIL*) REASONS="${REASONS}upscale: ${UP_RESULT#FAIL — }\n" ;;
+esac
+case "$M3D_RESULT" in
+  FAIL*) REASONS="${REASONS}3d: ${M3D_RESULT#FAIL — }\n" ;;
 esac
 if [ -n "$MODELS_BEFORE" ] && [ "$RESTORED" -ne 1 ]; then
   REASONS="${REASONS}models not restored\n"
