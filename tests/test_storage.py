@@ -247,6 +247,30 @@ def test_texture_defaults_true_and_round_trips(store: JobStore) -> None:
     assert store.get("t2").texture is False
 
 
+def test_polygons_round_trip(store: JobStore) -> None:
+    store.insert(make_job("p", polygons=12000, full_path="/x-full.glb"))
+    got = store.get("p")
+    assert (got.polygons, got.full_path) == (12000, "/x-full.glb")
+    store.insert(make_job("plain3d"))
+    assert (store.get("plain3d").polygons, store.get("plain3d").full_path) == (0, "")
+
+
+def test_cleanup_removes_the_full_model_too(store: JobStore, tmp_path: Path) -> None:
+    old = time.time() - 10 * 86400
+    files = {n: tmp_path / n for n in ("a.glb", "a-full.glb", "b-full.glb", "c-full.glb")}
+    for f in files.values():
+        f.write_bytes(b"x")
+    store.insert(make_job("a", state=JobState.DONE, created_at=old,
+                          path=str(files["a.glb"]), full_path=str(files["a-full.glb"])))
+    # Generated, but reducing it failed: only the full model exists.
+    store.insert(make_job("b", state=JobState.FAILED, created_at=old,
+                          full_path=str(files["b-full.glb"])))
+    store.insert(make_job("c", state=JobState.GENERATING, created_at=old,
+                          full_path=str(files["c-full.glb"])))
+    store.cleanup_drafts(7)
+    assert [n for n, f in files.items() if f.exists()] == ["c-full.glb"]
+
+
 def test_followup_model3d_round_trips(store: JobStore) -> None:
     store.insert(make_job("img", followup_model3d=True))
     assert store.get("img").followup_model3d is True

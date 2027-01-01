@@ -115,6 +115,11 @@ class Job:
     asset_format: str = "glb"
     # Full PBR texture bake, on by default; --no-texture clears it.
     texture: bool = True
+    # Triangles the finished asset must have; 0 keeps the full model.
+    polygons: int = 0
+    # The full model, kept beside a reduced one so that another number of
+    # polygons takes seconds. Empty when nothing was reduced.
+    full_path: str = ""
     # On an IMAGE job: spawn a MODEL3D job when this image reaches DONE
     # (the description-first pipeline). False for every other job.
     followup_model3d: bool = False

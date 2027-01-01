@@ -77,6 +77,8 @@ class Settings:
     # one empty: no 3D.
     model3d_engine: str = ""
     model3d_model: str = ""
+    # The hullyeah binary, which reduces the polygons (.env, optional).
+    model3d_reducer: str = ""
 
     def mode(self, name: str | None) -> Mode:
         """Return the named mode, or the default mode when ``name`` is None."""
@@ -128,6 +130,7 @@ def _env(env_file: Path | None) -> dict[str, str]:
         "DREAM_UPSCALE_MODEL",
         "DREAM_3D_ENGINE",
         "DREAM_3D_MODEL",
+        "DREAM_3D_REDUCER",
         "DREAM_API_PORT",
         "DREAM_TURBO_ADAPTER",
         "DREAM_STATE_DIR",
@@ -244,4 +247,5 @@ def load_settings(
         upscale_model=env.get("DREAM_UPSCALE_MODEL", "").strip(),
         model3d_engine=env.get("DREAM_3D_ENGINE", "").strip(),
         model3d_model=env.get("DREAM_3D_MODEL", "").strip(),
+        model3d_reducer=env.get("DREAM_3D_REDUCER", "").strip(),
     )

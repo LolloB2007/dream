@@ -28,6 +28,7 @@ def build_settings(
     upscale_model: str = "",
     model3d_engine: str = "",
     model3d_model: str = "",
+    model3d_reducer: str = "",
     ask_questions: bool = True,
 ) -> Settings:
     """Build a :class:`Settings` for tests.
@@ -44,6 +45,7 @@ def build_settings(
         "upscale_model": upscale_model,
         "model3d_engine": model3d_engine,
         "model3d_model": model3d_model,
+        "model3d_reducer": model3d_reducer,
         "api_port": 1,
         "mflux_python": "/usr/bin/false",  # never executed in these tests
         "model_path": "",

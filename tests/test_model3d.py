@@ -228,6 +228,103 @@ def test_model3d_from_job_requires_a_finished_image(engine):
         engine.model3d(from_job="no-such-job")
 
 
+# -- engine: a number of polygons ---------------------------------------------
+
+
+@pytest.fixture
+def reducing(engine):
+    engine.settings.model3d_reducer = "/fake/hullyeah"
+    return engine
+
+
+def test_polygons_reach_the_spec_and_the_full_model_is_kept(reducing, img_file):
+    job = reducing.model3d(image_path=img_file, polygons=12000)
+    finish(reducing, job)
+    spec = reducing.model3d_worker.calls[0]
+    assert spec["polygons"] == 12000
+    assert spec["reducer_path"] == "/fake/hullyeah"
+    assert spec["source_model_path"] == ""
+    assert spec["full_path"].endswith(f"{job.id}-full.glb")
+    assert reducing.get(job.id).full_path == spec["full_path"]
+
+
+def test_without_polygons_nothing_is_reduced(engine, img_file):
+    job = engine.model3d(image_path=img_file)
+    finish(engine, job)
+    spec = engine.model3d_worker.calls[0]
+    assert spec["polygons"] == 0 and spec["full_path"] == ""
+    assert engine.get(job.id).full_path == ""
+
+
+@pytest.mark.parametrize("polygons", [-5, 99, 200_001])
+def test_polygons_out_of_range(reducing, img_file, polygons):
+    with pytest.raises(DreamError, match="between 100 and 200000"):
+        reducing.model3d(image_path=img_file, polygons=polygons)
+
+
+def test_polygons_need_the_reducer(engine, img_file):
+    with pytest.raises(DreamError, match="DREAM_3D_REDUCER"):
+        engine.model3d(image_path=img_file, polygons=12000)
+
+
+def reduced_job(engine, img_file):
+    """A finished reduced asset whose full model is on disk."""
+    job = engine.model3d(image_path=img_file, polygons=12000, texture=False)
+    finish(engine, job)
+    Path(engine.get(job.id).full_path).write_bytes(b"full")
+    return engine.get(job.id)
+
+
+def test_a_3d_job_can_be_reduced_again(reducing, img_file):
+    first = reduced_job(reducing, img_file)
+    again = reducing.model3d(from_job=first.id, polygons=2500)
+    finish(reducing, again)
+    spec = reducing.model3d_worker.calls[1]
+    assert spec["source_model_path"] == first.full_path  # the full one, not 12,000
+    assert spec["polygons"] == 2500 and spec["texture"] is False
+    assert spec["input_image_path"] == "" and spec["full_path"] == ""
+    assert Path(first.full_path).is_file()
+
+
+def test_an_unreduced_3d_job_can_be_reduced(reducing, img_file):
+    full = reducing.model3d(image_path=img_file)
+    finish(reducing, full)
+    again = reducing.model3d(from_job=full.id, polygons=2500)
+    finish(reducing, again)
+    spec = reducing.model3d_worker.calls[1]
+    assert spec["source_model_path"] == reducing.get(full.id).path
+
+
+def test_reducing_again_needs_polygons_and_the_full_model(reducing, img_file):
+    first = reduced_job(reducing, img_file)
+    with pytest.raises(DreamError, match="how many polygons"):
+        reducing.model3d(from_job=first.id)
+    Path(first.full_path).unlink()
+    with pytest.raises(DreamError, match="full model .* is gone"):
+        reducing.model3d(from_job=first.id, polygons=2500)
+
+
+def test_the_full_model_is_saved_and_deleted_with_its_job(reducing, img_file):
+    kept, dropped = reduced_job(reducing, img_file), None
+    saved = reducing.save(kept.id)
+    assert Path(saved.full_path).parent == reducing.output_dir
+    assert Path(saved.full_path).read_bytes() == b"full"
+    again = reducing.model3d(from_job=kept.id, polygons=600)  # still possible
+    finish(reducing, again)
+    assert reducing.get(again.id).state is JobState.DONE
+    dropped = reduced_job(reducing, img_file)
+    reducing.delete(dropped.id)
+    assert not Path(dropped.full_path).exists()
+
+
+def test_polygons_survive_the_description_pipeline(reducing):
+    job = reducing.model3d(description="a small stone gargoyle", polygons=600)
+    assert job.kind is JobKind.IMAGE and job.polygons == 600
+    reducing._create_model3d_followup(job)
+    (m3d,) = [j for j in reducing.store.list_jobs() if j.kind is JobKind.MODEL3D]
+    assert m3d.polygons == 600
+
+
 # -- engine: the description-first pipeline -----------------------------------
 
 
@@ -349,6 +446,8 @@ def test_command_line_model3d(monkeypatch, capsys):
     assert calls[-1] == {"texture": False, "description": "a fox"}
     out, err = capsys.readouterr()
     assert out == "new\nnew\nnew\n"
+    assert cli.main(["model3d", "--image", "/x.png", "--polygons", "12000"]) == 0
+    assert calls[-1] == {"texture": True, "image_path": "/x.png", "polygons": 12000}
     assert "image job is created first" in err
 
 
@@ -411,7 +510,7 @@ def test_mcp_generate_3d_model():
     res = asyncio.run(server.call_tool("generate_3d_model", {"image_path": "/x.png"}))
     assert json.loads(res.content[0].text) == {"job_id": "new3d"}
     assert client.calls == [{"image_path": "/x.png", "from_job": "",
-                             "description": "", "texture": True}]
+                             "description": "", "texture": True, "polygons": 0}]
 
 
 def test_mcp_generate_3d_model_guards():

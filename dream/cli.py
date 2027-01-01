@@ -448,6 +448,8 @@ def cmd_model3d(args) -> int:
         fields["description"] = args.description
     if args.seed is not None:
         fields["seed"] = args.seed
+    if args.polygons is not None:
+        fields["polygons"] = args.polygons
     print(client.model3d(**fields)["job_id"])
     if args.description:
         print("an image job is created first; the 3D asset follows when it is done",
@@ -531,11 +533,14 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--image", metavar="PATH",
                        help="an image file to convert to a 3D asset")
     group.add_argument("--from-job", metavar="ID",
-                       help="a finished Dream image job to chain from")
+                       help="a finished image job to chain from, or with --polygons "
+                            "a 3D job to reduce again")
     group.add_argument("--description", metavar="TEXT",
                        help="a description (an image job is made first, then the 3D asset)")
     p.add_argument("--no-texture", action="store_true",
                    help="skip the texture bake (a fast geometry-only draft)")
+    p.add_argument("--polygons", type=int, default=None, metavar="N",
+                   help="reduce the asset to N triangles (the full model is kept)")
     p.add_argument("--seed", type=int, default=None)
 
     p = sub.add_parser("cancel", help="cancel a queued or generating job")

@@ -52,7 +52,9 @@ MODEL3D_DESCRIPTION = (
     "chain from (from_job), or a plain-language description (description). A "
     "description creates an image job first; the 3D asset follows when that "
     "image is done. texture=False skips the texture bake for a fast "
-    "geometry-only draft. Returns a job id immediately. IMPORTANT: end your "
+    "geometry-only draft. polygons=N reduces the asset to N triangles and "
+    "keeps the full model; from_job may then also be a 3D job, which is "
+    "reduced again in seconds. Returns a job id immediately. IMPORTANT: end your "
     "turn right away and check the job later with get_job — your own model is "
     "about to be unloaded to free memory."
 )
@@ -151,14 +153,16 @@ def create_server(client: ApiClient) -> MCPServer:
 
     @server.tool(name="generate_3d_model", description=MODEL3D_DESCRIPTION)
     def generate_3d_model(image_path: str = "", from_job: str = "",
-                          description: str = "", texture: bool = True) -> dict:
+                          description: str = "", texture: bool = True,
+                          polygons: int = 0) -> dict:
         given = [bool(image_path), bool(from_job), bool(description)]
         if not any(given):
             return {"error": "provide an image_path, a from_job or a description"}
         if sum(given) > 1:
             return {"error": "provide exactly one input: image_path, from_job or description"}
         return _call(client.model3d, image_path=image_path, from_job=from_job,
-                     description=description, texture=texture)
+                     description=description, texture=texture,
+                     polygons=polygons)
 
     return server
 

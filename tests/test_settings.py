@@ -251,6 +251,9 @@ def test_model3d_settings(tmp_path, monkeypatch):
     s = load_settings(env_file=env_file, config_file=config_file)
     assert (s.model3d_engine, s.model3d_model) == ("/opt/trellis-cli", "/opt/w")
 
+    assert s.model3d_reducer == ""
+    monkeypatch.setenv("DREAM_3D_REDUCER", "/opt/hullyeah")
     monkeypatch.setenv("DREAM_3D_MODEL", "/env/w")
     s = load_settings(env_file=env_file, config_file=config_file)
     assert (s.model3d_engine, s.model3d_model) == ("/opt/trellis-cli", "/env/w")
+    assert s.model3d_reducer == "/opt/hullyeah"

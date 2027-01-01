@@ -59,6 +59,7 @@ class Model3dRequest(BaseModel):
     description: str = ""
     texture: bool = True
     seed: int | None = None
+    polygons: int = 0
 
 
 class AnswerRequest(BaseModel):
@@ -95,6 +96,8 @@ def _job_to_dict(job: Job) -> dict:
         "asset_format": job.asset_format,
         "texture": job.texture,
         "followup_model3d": job.followup_model3d,
+        "polygons": job.polygons,
+        "full_path": job.full_path,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -251,6 +254,7 @@ def create_app(engine: DreamEngine, settings) -> FastAPI:
                 description=req.description,
                 texture=req.texture,
                 seed=req.seed,
+                polygons=req.polygons,
             )
         except (DreamError, SettingsError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -69,6 +69,10 @@ MAX_SIZE = 4096
 MIN_FACTOR = 2
 MAX_FACTOR = 4
 
+# How many polygons (triangles) a reduced 3D asset may have.
+MIN_POLYGONS = 100
+MAX_POLYGONS = 200_000
+
 # How many reference images MFlux's edit pipeline accepts (its MAX_REFERENCES).
 MAX_REFERENCES = 10
 
@@ -401,6 +405,7 @@ class DreamEngine:
         description: str = "",
         texture: bool = True,
         seed: int | None = None,
+        polygons: int = 0,
         simulate: str = "",
     ) -> Job:
         """Enqueue a 3D asset job (Pixal3D image-to-3D).
@@ -411,6 +416,10 @@ class DreamEngine:
         content rule, MFlux worker) tagged to spawn this 3D job when the image
         is done. The input image is not judged by the content rule (no vision
         model is loaded); a description's text is judged through the image job.
+
+        ``polygons`` reduces the asset to that many triangles and keeps the full
+        model. ``from_job`` may then also be a 3D job: its full model is reduced
+        again, without generating anything.
         """
         given = [bool(image_path), bool(from_job), bool(description)]
         if not any(given):
@@ -427,6 +436,17 @@ class DreamEngine:
                 "3D generation is not configured; set DREAM_3D_ENGINE and "
                 "DREAM_3D_MODEL in .env"
             )
+        if polygons:
+            if not MIN_POLYGONS <= polygons <= MAX_POLYGONS:
+                raise DreamError(
+                    f"polygons must be between {MIN_POLYGONS} and "
+                    f"{MAX_POLYGONS}, got {polygons}"
+                )
+            if not self.settings.model3d_reducer:
+                raise DreamError(
+                    "reducing polygons is not configured; set DREAM_3D_REDUCER "
+                    "in .env"
+                )
         if seed is not None and not 0 <= seed < 2**63:
             raise DreamError(
                 f"seed must be a non-negative integer below 2**63, got {seed}"
@@ -442,6 +462,7 @@ class DreamEngine:
                 seed=seed,
                 followup_model3d=True,
                 texture=texture,
+                polygons=polygons,
                 simulate=simulate,
             )
 
@@ -454,7 +475,16 @@ class DreamEngine:
             src = self.store.get(from_job)
             if src is None:
                 raise DreamError(f"job {from_job} not found")
-            if (src.state is not JobState.DONE or not src.path
+            if src.kind is JobKind.MODEL3D:
+                if not polygons:
+                    raise DreamError(
+                        f"job {from_job} is a 3D asset already; say how many "
+                        "polygons it should be reduced to"
+                    )
+                if self._full_model(src) is None:
+                    raise DreamError(f"the full model of job {from_job} is gone")
+                texture = src.texture
+            elif (src.state is not JobState.DONE or not src.path
                     or not Path(src.path).is_file()):
                 raise DreamError(
                     f"job {from_job} is not a finished image with a file"
@@ -470,6 +500,7 @@ class DreamEngine:
             kind=JobKind.MODEL3D,
             seed=seed,
             texture=texture,
+            polygons=polygons,
             asset_format="glb",
             input_image_path=input_image_path,
             source_job_id=source_job_id,
@@ -566,6 +597,13 @@ class DreamEngine:
             raise DreamError(
                 f"job {job_id} has no image to save (the draft file is gone)"
             )
+        if job.full_path:
+            full = self.output_dir / Path(job.full_path).name
+            try:
+                shutil.move(job.full_path, str(full))
+                job.full_path = str(full)
+            except FileNotFoundError:
+                job.full_path = ""
         job.path = str(dst)
         job.saved = True
         job.updated_at = time.time()
@@ -593,9 +631,9 @@ class DreamEngine:
             raise JobActiveError(
                 f"job {job_id} is {job.state.value}; cancel it before deleting"
             )
-        if job.path:
+        for name in filter(None, (job.path, job.full_path)):
             try:
-                Path(job.path).unlink()
+                Path(name).unlink()
             except FileNotFoundError:
                 pass
         with self._lock:
@@ -1606,20 +1644,33 @@ class DreamEngine:
         moves its file. Resolution and texture size are constants: 1024 is
         the only resolution of the single-view model.
         """
+        src = full = ""
         if job.input_image_path:
             src = job.input_image_path
             if not Path(src).is_file():
                 return {}, f"the image {src} is gone"
         else:
             src_job = self.store.get(job.source_job_id)
-            if src_job is None or not src_job.path or not Path(src_job.path).is_file():
+            if src_job is not None and src_job.kind is JobKind.MODEL3D:
+                full = self._full_model(src_job)
+                if full is None:
+                    return {}, f"the full model of job {job.source_job_id} is gone"
+            elif (src_job is None or not src_job.path
+                    or not Path(src_job.path).is_file()):
                 return {}, f"the image of job {job.source_job_id} is gone"
-            src = src_job.path
+            else:
+                src = src_job.path
+        if job.polygons and not full:
+            job.full_path = str(self.drafts_dir / f"{job.id}-full.glb")
         return {
             "engine_path": self.settings.model3d_engine,
             "model_path": self.settings.model3d_model,
             "swift_path": SWIFT,
+            "reducer_path": self.settings.model3d_reducer,
             "input_image_path": src,
+            "source_model_path": full,
+            "polygons": job.polygons,
+            "full_path": job.full_path,
             "output_path": str(self.drafts_dir / f"{job.id}.glb"),
             "seed": job.seed,
             "resolution": 1024,
@@ -1627,6 +1678,12 @@ class DreamEngine:
             "texture_size": 2048,
             "simulate": job.simulate,
         }, ""
+
+    @staticmethod
+    def _full_model(job: Job) -> str | None:
+        """The unreduced model of a 3D job, or None when there is no such file."""
+        path = job.full_path or ("" if job.polygons else job.path)
+        return path if path and Path(path).is_file() else None
 
     def _create_model3d_followup(self, image_job: Job) -> None:
         """Spawn the 3D job a description-first image job was tagged for.
@@ -1644,6 +1701,7 @@ class DreamEngine:
             kind=JobKind.MODEL3D,
             seed=_random_seed(),
             texture=image_job.texture,
+            polygons=image_job.polygons,
             asset_format="glb",
             source_job_id=image_job.id,
             content_checked=True,  # the source image passed the rule
@@ -1737,6 +1795,7 @@ class DreamEngine:
         source_job_id: str = "",
         followup_model3d: bool = False,
         texture: bool = True,
+        polygons: int = 0,
         simulate: str = "",
     ) -> Job:
         m = self.settings.mode(mode)
@@ -1782,6 +1841,7 @@ class DreamEngine:
             source_job_id=source_job_id,
             followup_model3d=followup_model3d,
             texture=texture,
+            polygons=polygons,
             simulate=simulate,
         )
         if content_rule.check(self._rule_texts(job), job.negative_prompt) is Verdict.REFUSE:

@@ -126,7 +126,7 @@ uv run dream watch <job_id>        # poll until the job finishes
 uv run dream list                  # recent jobs
 uv run dream upscale <job_id>      # a 2x larger version, as a new job (--factor 2-4)
 uv run dream reference --prompt "..." --reference <path> [--reference <path> ...]  # a new image guided by reference images (first is the edit source)
-uv run dream model3d --image <path>      # a 3D asset (GLB) from an image; also --from-job <id> or --description "..." (--no-texture for a fast draft)
+uv run dream model3d --image <path>      # a 3D asset (GLB) from an image; also --from-job <id> or --description "..." (--polygons N for N triangles, --no-texture for a fast draft)
 uv run dream save <job_id>         # move a finished draft to the output folder
 uv run dream cancel <job_id>
 uv run dream answer <job_id> <answer> ...  # answer a waiting job's questions
@@ -152,7 +152,7 @@ All endpoints require `Authorization: Bearer <DREAM_API_TOKEN>`.
 | `/jobs/{id}/change` | POST | edit an earlier job's prompt with an instruction; the new job reuses its seed, size and mode (**experimental**, see below) |
 | `/jobs/{id}/upscale` | POST | make a larger version of a finished image (optional `factor`, 2 to 4); returns a new job id (202) |
 | `/reference` | POST | a new image guided by reference images (`prompt`, `reference_paths`, optional `seed`, `width`, `height`); returns a new job id (202) |
-| `/model3d` | POST | a 3D asset (GLB) from exactly one of `image_path`, `from_job` or `description` (optional `texture`, `seed`); returns a job id (202) |
+| `/model3d` | POST | a 3D asset (GLB) from exactly one of `image_path`, `from_job` or `description` (optional `polygons`, `texture`, `seed`); returns a job id (202) |
 | `/jobs/{id}` | DELETE | delete the record and the draft file (refuses to delete saved images) |
 | `/health` | GET | liveness |
 
@@ -234,6 +234,18 @@ pictures and the limits. Exactly one input is required:
 `--no-texture` skips the texture bake for a fast geometry-only draft. The
 asset is written as `<job-id>.glb` and saved like any other draft.
 
+`--polygons N` gives you the asset with N triangles (100 to 200,000), textures
+included. The full model is kept next to it, so another number takes seconds
+instead of a new generation:
+
+```sh
+dream model3d --image house.png --polygons 600       # the asset, with 600 triangles
+dream model3d --from-job <that job> --polygons 150   # the same model, smaller
+```
+
+This needs `DREAM_3D_REDUCER`, the `hullyeah` binary
+([docs/3D.md](docs/3D.md#reducing-polygons-optional)).
+
 - The input image is never judged by the content rule (it carries no text); a
   `--description` is judged through the image job's normal path. This is the
   same text-only policy as reference jobs, documented rather than hidden.
@@ -264,7 +276,8 @@ that writes prompts; when empty, `DREAM_OMLX_MODEL` writes them),
 `DREAM_API_TOKEN`, `DREAM_API_PORT`, `DREAM_MFLUX_PYTHON`,
 `DREAM_MODEL_PATH`, `DREAM_TURBO_ADAPTER`, `DREAM_UPSCALE_MODEL` (optional),
 `DREAM_3D_ENGINE` and `DREAM_3D_MODEL` (optional: the pixal3d.cpp binary and its
-weights folder, for 3D assets),
+weights folder, for 3D assets), `DREAM_3D_REDUCER` (optional: the hullyeah
+binary, for `--polygons`),
 `DREAM_OUTPUT_DIR`,
 `DREAM_STATE_DIR`, `DREAM_HOOK`.
 

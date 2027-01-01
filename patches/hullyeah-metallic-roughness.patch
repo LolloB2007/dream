@@ -1,0 +1,152 @@
+diff --git a/crates/hullyeah-core/src/bake.rs b/crates/hullyeah-core/src/bake.rs
+index b38715f..d1e83da 100644
+--- a/crates/hullyeah-core/src/bake.rs
++++ b/crates/hullyeah-core/src/bake.rs
+@@ -622,10 +622,8 @@ pub fn bake_pbr_maps_with_options(
+                             l_ao[idx * 3 + 1] = ao_u8;
+                             l_ao[idx * 3 + 2] = ao_u8;
+ 
+-                            let (rough, metal) = if let Some((hi_ti, _)) = hi_hit {
+-                                high.tri_material(hi_ti)
+-                                    .map(|m| (m.roughness as f64, m.metallic as f64))
+-                                    .unwrap_or((0.6, 0.1))
++                            let (rough, metal) = if let Some((hi_ti, hb)) = hi_hit {
++                                sample_high_rough_metal(high, hi_ti, hb)
+                             } else {
+                                 low.tri_material(bt.ti)
+                                     .map(|m| (m.roughness as f64, m.metallic as f64))
+@@ -900,6 +898,24 @@ fn sample_high_albedo(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> [f64; 3] {
+     }
+ }
+ 
++/// Roughness and metallic at `(tri_idx, bary)` on `high`: the material's factors, scaled by its
++/// `metallicRoughnessTexture` (linear; G = roughness, B = metallic) when it has one.
++fn sample_high_rough_metal(high: &Mesh, tri_idx: usize, bary: [f64; 3]) -> (f64, f64) {
++    let Some(mat) = high.tri_material(tri_idx) else {
++        return (0.6, 0.1);
++    };
++    let (rough, metal) = (mat.roughness as f64, mat.metallic as f64);
++    match (mat.mr_tex.as_ref(), high.uvs.get(tri_idx)) {
++        (Some(tex), Some(uv3)) => {
++            let u = uv3[0].x * bary[0] + uv3[1].x * bary[1] + uv3[2].x * bary[2];
++            let v_obj = uv3[0].y * bary[0] + uv3[1].y * bary[1] + uv3[2].y * bary[2];
++            let s = tex.sample_bilinear(u, 1.0 - v_obj);
++            (rough * s[1], metal * s[2])
++        }
++        _ => (rough, metal),
++    }
++}
++
+ /// UV seams and hard normal seams both require separate glTF vertices and tangent sums.
+ pub(crate) fn seam_key(vertex: usize, uv: Vec2, normal: Vec3) -> (usize, [i32; 2], [i32; 3]) {
+     let uv = [uv.x, uv.y].map(|c| (c * 1e4).round() as i32);
+diff --git a/crates/hullyeah-core/src/io.rs b/crates/hullyeah-core/src/io.rs
+index 81201c9..f66fa68 100644
+--- a/crates/hullyeah-core/src/io.rs
++++ b/crates/hullyeah-core/src/io.rs
+@@ -1351,6 +1351,43 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String>
+                     }
+                 }
+             }
++            let mut mr_tex: Option<Arc<Texture2D>> = None;
++            if let Some(tex_idx) = pbr
++                .and_then(|p| p.get("metallicRoughnessTexture"))
++                .and_then(|t| t.get("index"))
++                .and_then(|v| v.as_usize())
++            {
++                if let Some(img_idx) = textures_arr
++                    .and_then(|ts| ts.get(tex_idx))
++                    .and_then(|t| t.get("source"))
++                    .and_then(|v| v.as_usize())
++                {
++                    if let Some(cached) = decoded_imgs.get(&img_idx) {
++                        mr_tex = Some(Arc::clone(cached));
++                    } else if let Some(bv_idx) = images_arr
++                        .and_then(|is| is.get(img_idx))
++                        .and_then(|img| img.get("bufferView"))
++                        .and_then(|v| v.as_usize())
++                    {
++                        if let Some(bv) = buffer_views.get(bv_idx) {
++                            let b_off =
++                                bv.get("byteOffset").and_then(|v| v.as_usize()).unwrap_or(0);
++                            let b_len =
++                                bv.get("byteLength").and_then(|v| v.as_usize()).unwrap_or(0);
++                            if b_off
++                                .checked_add(b_len)
++                                .map_or(false, |end| end <= bin.len())
++                            {
++                                if let Ok(tex) = decode_png(&bin[b_off..b_off + b_len]) {
++                                    let arc = Arc::new(tex);
++                                    decoded_imgs.insert(img_idx, Arc::clone(&arc));
++                                    mr_tex = Some(arc);
++                                }
++                            }
++                        }
++                    }
++                }
++            }
+             let base_color = pbr
+                 .and_then(|p| p.get("baseColorFactor"))
+                 .and_then(|v| v.as_arr())
+@@ -1418,6 +1455,7 @@ pub fn parse_glb(bytes: &[u8], name: impl Into<String>) -> Result<Mesh, String>
+                 roughness,
+                 emissive,
+                 albedo_tex,
++                mr_tex,
+             });
+         }
+     }
+@@ -2716,7 +2754,11 @@ pub fn export_glb_with_options(asset: &AssetState, include_hulls: bool, quantize
+ 
+         // Multi-material Forma assemblies share a single glTF 2.0 Packed ORM PNG (`R=AO, G=Roughness, B=Metallic`)
+         // across both `occlusionTexture` and `metallicRoughnessTexture` (1 draw call, zero duplicate image!).
+-        let use_packed_orm = multi_mat_source && br.orm_png.is_some();
++        let has_mr_tex = [Some(&asset.mesh), asset.high_mesh.as_deref()]
++            .into_iter()
++            .flatten()
++            .any(|m| m.materials.iter().any(|pm| pm.mr_tex.is_some()));
++        let use_packed_orm = (multi_mat_source || has_mr_tex) && br.orm_png.is_some();
+         let occ_bytes: &[u8] = if use_packed_orm {
+             br.orm_png.as_deref().unwrap_or(&br.ao_png)
+         } else {
+diff --git a/crates/hullyeah-core/src/lib.rs b/crates/hullyeah-core/src/lib.rs
+index 5674864..1fdb169 100644
+--- a/crates/hullyeah-core/src/lib.rs
++++ b/crates/hullyeah-core/src/lib.rs
+@@ -566,6 +566,7 @@ mod tests {
+                 roughness: 0.25,
+                 emissive: [0.0, 0.0, 0.0],
+                 albedo_tex: None,
++                mr_tex: None,
+             },
+             PbrMaterial {
+                 name: "rubber_grip".into(),
+@@ -574,6 +575,7 @@ mod tests {
+                 roughness: 0.90,
+                 emissive: [0.0, 0.0, 0.0],
+                 albedo_tex: None,
++                mr_tex: None,
+             },
+         ];
+         high.tri_mat = high
+diff --git a/crates/hullyeah-core/src/mesh.rs b/crates/hullyeah-core/src/mesh.rs
+index ebbcdbd..a4353c7 100644
+--- a/crates/hullyeah-core/src/mesh.rs
++++ b/crates/hullyeah-core/src/mesh.rs
+@@ -69,6 +69,8 @@ pub struct PbrMaterial {
+     pub emissive: [f32; 3],
+     /// Optional embedded baseColor/albedo texture belonging to this material.
+     pub albedo_tex: Option<Arc<Texture2D>>,
++    /// Optional embedded metallic-roughness texture (glTF: G = roughness, B = metallic).
++    pub mr_tex: Option<Arc<Texture2D>>,
+ }
+ 
+ impl Default for PbrMaterial {
+@@ -80,6 +82,7 @@ impl Default for PbrMaterial {
+             roughness: 0.6,
+             emissive: [0.0, 0.0, 0.0],
+             albedo_tex: None,
++            mr_tex: None,
+         }
+     }
+ }

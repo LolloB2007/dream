@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     input_image_path TEXT NOT NULL DEFAULT '',
     asset_format TEXT NOT NULL DEFAULT 'glb',
     texture INTEGER NOT NULL DEFAULT 1,
-    followup_model3d INTEGER NOT NULL DEFAULT 0
+    followup_model3d INTEGER NOT NULL DEFAULT 0,
+    polygons        INTEGER NOT NULL DEFAULT 0,
+    full_path       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs (created_at DESC);
 """
@@ -74,6 +76,8 @@ _ADDED_COLUMNS = {
     "asset_format": "TEXT NOT NULL DEFAULT 'glb'",
     "texture": "INTEGER NOT NULL DEFAULT 1",
     "followup_model3d": "INTEGER NOT NULL DEFAULT 0",
+    "polygons": "INTEGER NOT NULL DEFAULT 0",
+    "full_path": "TEXT NOT NULL DEFAULT ''",
 }
 
 # Column order used for INSERT/UPDATE and for row -> Job mapping.
@@ -112,6 +116,8 @@ _COLUMNS = (
     "asset_format",
     "texture",
     "followup_model3d",
+    "polygons",
+    "full_path",
 )
 
 
@@ -168,6 +174,8 @@ def _row_to_job(row: sqlite3.Row) -> Job:
         asset_format=row["asset_format"],
         texture=bool(row["texture"]),
         followup_model3d=bool(row["followup_model3d"]),
+        polygons=row["polygons"],
+        full_path=row["full_path"],
     )
 
 
@@ -298,18 +306,20 @@ class JobStore:
         cutoff = time.time() - retention_days * 86400
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, path FROM jobs WHERE saved = 0 AND path != '' "
-                "AND created_at < ?",
+                "SELECT id, path, full_path FROM jobs WHERE saved = 0 "
+                "AND (path != '' OR (full_path != '' "
+                "AND state IN ('failed', 'cancelled'))) AND created_at < ?",
                 (cutoff,),
             ).fetchall()
             removed: list[Path] = []
             for row in rows:
-                path = Path(row["path"])
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                removed.append(path)
+                for name in filter(None, (row["path"], row["full_path"])):
+                    path = Path(name)
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    removed.append(path)
                 self._conn.execute("DELETE FROM jobs WHERE id = ?", (row["id"],))
             self._conn.commit()
         return removed

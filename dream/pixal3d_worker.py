@@ -11,7 +11,8 @@ Protocol (docs/PLAN.md §7, mirrored in dream/worker.py):
 
 * reads one JSON spec file: ``engine_path``, ``model_path``, ``swift_path``,
   ``input_image_path``, ``output_path``, ``seed``, ``resolution``,
-  ``texture``, ``texture_size``;
+  ``texture``, ``texture_size``, and for a reduced asset ``reducer_path``,
+  ``polygons``, ``full_path`` and ``source_model_path``;
 * writes JSON lines to stdout: ``progress``, ``log``, ``done``, ``error``;
 * exits 0 on success, non-zero on failure.
 
@@ -20,6 +21,11 @@ Pixal3D's single-view pipeline makes the textured mesh. macOS's own Vision
 framework does the cutting in about a second (cutout.swift). When it finds no
 object, the engine's BiRefNet takes over; part of that runs on the processor
 on a Mac, so it needs a minute or two.
+
+With ``polygons``, Hullyeah then reduces the asset to that many triangles and
+bakes the full model's texture and relief onto it. The full model is kept at
+``full_path``. With ``source_model_path`` nothing is generated: that model is
+reduced.
 
 Safety rails:
 
@@ -196,8 +202,47 @@ def cut_out(base: list[str], swift: str, image: str, scratch: Path) -> tuple[Pat
     return cutout, peak
 
 
-def check_glb(path: Path, texture: bool) -> tuple[int, int]:
-    """Vertices and triangles of a finished GLB; raises if it is not usable."""
+def reduce_model(tool: str, full: Path, polygons: int, texture: bool,
+                 scratch: Path) -> tuple[Path, int]:
+    """Make a copy of a full model with ``polygons`` triangles. Also returns the peak.
+
+    The generated mesh has hidden inner layers. Reducing it directly spends the
+    triangles on those and tears the surface, so its outer skin is rebuilt first.
+    The fewer polygons, the coarser that skin: a fine one collapses at a few hundred.
+    """
+    emit({"type": "log", "message": f"reducing the model to {polygons:,} polygons"})
+    reduced = scratch / "reduced.glb"
+    skin = 24 if polygons < 800 else 64 if polygons < 2000 else 256
+    steps = [
+        "weld(eps=1e-5)",
+        f"voxel_remesh(res={skin}, smooth=1, project=true)",
+        f"decimate(tris={polygons})",
+    ]
+    if texture:
+        size = 1024 if polygons < 1000 else 2048
+        steps += ["uv_pack()", f"bake_maps(res={size}, gpu=true)"]
+    peak = run_engine([
+        tool, "eval", "--in", str(full), "--no-strict", "-e", " | ".join(steps),
+        "--glb", str(reduced),
+    ])
+    _, triangles = check_glb(reduced, texture)
+    if triangles > polygons:
+        raise RuntimeError(f"the model could only be reduced to {triangles:,} polygons")
+    if triangles < polygons:
+        emit({"type": "log", "message": f"the whole surface needs only {triangles:,}"})
+    if texture and not any(
+        "metallicRoughnessTexture" in m.get("pbrMetallicRoughness", {})
+        for m in read_glb(reduced).get("materials", [])
+    ):
+        raise RuntimeError(
+            "this hullyeah loses the roughness and metal of the surface; build it "
+            "with the patch in Dream's patches folder (docs/3D.md)"
+        )
+    return reduced, peak
+
+
+def read_glb(path: Path) -> dict:
+    """The JSON part of a complete GLB file; raises if it is not one."""
     if not path.is_file():
         raise RuntimeError("the 3D engine finished without writing a GLB")
     with path.open("rb") as f:
@@ -207,7 +252,12 @@ def check_glb(path: Path, texture: bool) -> tuple[int, int]:
         length = struct.unpack_from("<I", header, 8)[0]
         if length != path.stat().st_size:
             raise RuntimeError("the 3D engine wrote an incomplete GLB")
-        data = json.loads(f.read(struct.unpack_from("<I", header, 12)[0]))
+        return json.loads(f.read(struct.unpack_from("<I", header, 12)[0]))
+
+
+def check_glb(path: Path, texture: bool) -> tuple[int, int]:
+    """Vertices and triangles of a finished GLB; raises if it is not usable."""
+    data = read_glb(path)
     vertices = triangles = 0
     for mesh in data.get("meshes", []):
         for part in mesh.get("primitives", []):
@@ -224,6 +274,30 @@ def check_glb(path: Path, texture: bool) -> tuple[int, int]:
     return vertices, triangles
 
 
+def generate(spec: dict, texture: bool, scratch: Path) -> tuple[Path, int]:
+    """Make the full model from the picture. Returns it and the peak memory."""
+    base = [spec["engine_path"], "--models", spec["model_path"], "--require-gpu"]
+
+    cutout, peak = cut_out(
+        base, spec.get("swift_path", ""), spec["input_image_path"], scratch
+    )
+
+    emit({"type": "log", "message": "making the 3D asset"})
+    made = scratch / "asset.glb"
+    command = [
+        *base, "--sv-image", str(cutout), "--output", str(made),
+        "--seed", str(int(spec.get("seed", 0)) % 2**31),
+        "--res", str(int(spec.get("resolution", 1024))),
+        "--atlas", str(int(spec.get("texture_size", 2048))),
+        "--webp", "off",  # PNG textures: lossless and readable everywhere
+    ]
+    if not texture:
+        command.append("--no-texture")
+    passes = SHAPE_PASSES + (TEXTURE_PASSES if texture else 0)
+    peak = max(peak, run_engine(command, Progress(passes)))
+    return made, peak
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         emit({"type": "error", "message": "usage: pixal3d_worker.py <spec.json>"})
@@ -235,33 +309,33 @@ def main() -> int:
     scratch: Path | None = None
     try:
         spec = json.loads(Path(sys.argv[1]).read_text())
-        for key in ("engine_path", "model_path", "input_image_path", "output_path"):
+        source_model = spec.get("source_model_path", "")
+        polygons = int(spec.get("polygons", 0))
+        needed = ["output_path"]
+        needed += ["source_model_path"] if source_model else [
+            "engine_path", "model_path", "input_image_path"]
+        needed += ["reducer_path"] if polygons else []
+        needed += ["polygons"] if source_model else []
+        for key in needed:
             if not spec.get(key):
                 raise RuntimeError(f"no {key} in the spec")
         texture = bool(spec.get("texture", True))
         output = Path(spec["output_path"])
         output.parent.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix=f".{output.stem}-", dir=output.parent))
-        base = [spec["engine_path"], "--models", spec["model_path"], "--require-gpu"]
 
-        cutout, peak = cut_out(
-            base, spec.get("swift_path", ""), spec["input_image_path"], scratch
-        )
-
-        emit({"type": "log", "message": "making the 3D asset"})
-        made = scratch / "asset.glb"
-        command = [
-            *base, "--sv-image", str(cutout), "--output", str(made),
-            "--seed", str(int(spec.get("seed", 0)) % 2**31),
-            "--res", str(int(spec.get("resolution", 1024))),
-            "--atlas", str(int(spec.get("texture_size", 2048))),
-            "--webp", "off",  # PNG textures: lossless and readable everywhere
-        ]
-        if not texture:
-            command.append("--no-texture")
-        passes = SHAPE_PASSES + (TEXTURE_PASSES if texture else 0)
-        peak = max(peak, run_engine(command, Progress(passes)))
-
+        if source_model:
+            made, peak = Path(source_model), 0
+        else:
+            made, peak = generate(spec, texture, scratch)
+            check_glb(made, texture)
+        if polygons:
+            if not source_model and spec.get("full_path"):
+                # Keep the full model first: it took minutes, reducing takes seconds.
+                made = Path(shutil.move(made, spec["full_path"]))
+            made, used = reduce_model(
+                spec["reducer_path"], made, polygons, texture, scratch)
+            peak = max(peak, used)
         vertices, triangles = check_glb(made, texture)
         os.replace(made, output)
         emit({
