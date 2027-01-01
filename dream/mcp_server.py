@@ -47,7 +47,7 @@ REFERENCE_DESCRIPTION = (
 
 
 MODEL3D_DESCRIPTION = (
-    "Generate a 3D asset (a textured GLB) with TRELLIS.2, from exactly one "
+    "Generate a 3D asset (a textured GLB) with Pixal3D, from exactly one "
     "input: an image file path (image_path), a finished Dream image job to "
     "chain from (from_job), or a plain-language description (description). A "
     "description creates an image job first; the 3D asset follows when that "
@@ -70,7 +70,7 @@ def create_server(client: ApiClient) -> MCPServer:
     server = MCPServer(
         "dream",
         instructions=(
-            "Dream generates images with MFlux and 3D assets with TRELLIS.2 on "
+            "Dream generates images with MFlux and 3D assets with Pixal3D on "
             "this Mac. Submit a job with generate_image (or generate_3d_model) "
             "and check it later with get_job; never wait for the image in the "
             "same turn. A description job may pause waiting_input with "

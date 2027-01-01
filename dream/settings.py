@@ -73,8 +73,10 @@ class Settings:
 
     # Folder of the SeedVR2 build (.env, optional). Empty: no upscaling.
     upscale_model: str = ""
-    # Python of the trellis-silicon venv (.env, optional). Empty: no 3D.
-    trellis_python: str = ""
+    # The pixal3d.cpp binary and its weights folder (.env, optional). Either
+    # one empty: no 3D.
+    model3d_engine: str = ""
+    model3d_model: str = ""
 
     def mode(self, name: str | None) -> Mode:
         """Return the named mode, or the default mode when ``name`` is None."""
@@ -124,7 +126,8 @@ def _env(env_file: Path | None) -> dict[str, str]:
         "DREAM_OMLX_MODEL",
         "DREAM_PROMPT_MODEL",
         "DREAM_UPSCALE_MODEL",
-        "DREAM_3D_PYTHON",
+        "DREAM_3D_ENGINE",
+        "DREAM_3D_MODEL",
         "DREAM_API_PORT",
         "DREAM_TURBO_ADAPTER",
         "DREAM_STATE_DIR",
@@ -239,5 +242,6 @@ def load_settings(
         memory=memory,
         prompt_writer=prompt_writer,
         upscale_model=env.get("DREAM_UPSCALE_MODEL", "").strip(),
-        trellis_python=env.get("DREAM_3D_PYTHON", "").strip(),
+        model3d_engine=env.get("DREAM_3D_ENGINE", "").strip(),
+        model3d_model=env.get("DREAM_3D_MODEL", "").strip(),
     )

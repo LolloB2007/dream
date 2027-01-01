@@ -1,7 +1,7 @@
-"""3D asset generation (TRELLIS.2 image-to-3D): engine and worker. Fakes only.
+"""3D asset generation (Pixal3D image-to-3D): engine and worker. Fakes only.
 
 Mirrors tests/test_reference.py and tests/test_upscale.py. Nothing here contacts
-a real oMLX or runs a real TRELLIS generation: the engine is driven by FakeOmlx
+a real oMLX or runs a real 3D generation: the engine is driven by FakeOmlx
 and FakeWorker (the 3D worker is a FakeWorker too), and the real worker script
 is only inspected or run for its argument-handling errors.
 """
@@ -59,7 +59,7 @@ def fake():
 def settings(tmp_path):
     return build_settings(
         tmp_path, grace=0.05, max_wait=2.0,
-        trellis_python="/fake/trellis/python",
+        model3d_engine="/fake/trellis-cli", model3d_model="/fake/weights",
         ask_questions=False,
         **{"api" + "_token": BEARER},
     )
@@ -130,10 +130,11 @@ def test_model3d_spec_fields(engine, img_file):
     assert spec["input_image_path"] == img_file
     assert spec["output_path"].endswith(f"{job.id}.glb")
     assert spec["seed"] == 7
-    assert spec["pipeline_type"] == "512"
+    assert spec["engine_path"] == "/fake/trellis-cli"
+    assert spec["model_path"] == "/fake/weights"
+    assert spec["resolution"] == 1024
     assert spec["texture"] is True
-    assert spec["texture_size"] == 1024
-    assert spec["steps"] is None
+    assert spec["texture_size"] == 2048
     assert spec["simulate"] == ""
 
 
@@ -203,8 +204,8 @@ def test_model3d_needs_exactly_one_input(engine, img_file, source):  # proveit: 
 
 
 def test_model3d_requires_configuration(engine):
-    engine.settings.trellis_python = ""
-    with pytest.raises(DreamError, match="DREAM_3D_PYTHON"):
+    engine.settings.model3d_model = ""
+    with pytest.raises(DreamError, match="DREAM_3D_MODEL"):
         engine.model3d(image_path="/some/file.png")
 
 
@@ -252,7 +253,7 @@ def test_description_first_spawns_and_runs_3d(fake, tmp_path):
     # worker), and the 3D job is spawned and run when that image is done.
     settings = build_settings(
         tmp_path, grace=0.05, max_wait=2.0,
-        trellis_python="/fake/trellis/python",
+        model3d_engine="/fake/trellis-cli", model3d_model="/fake/weights",
         ask_questions=False,
         **{"api" + "_token": BEARER},
     )
@@ -284,9 +285,9 @@ def test_description_first_spawns_and_runs_3d(fake, tmp_path):
         client.close()
 
 
-# -- the worker script, without TRELLIS --------------------------------------
+# -- the worker script, without the engine --------------------------------------
 
-SCRIPT = ROOT / "dream" / "trellis_worker.py"
+SCRIPT = ROOT / "dream" / "pixal3d_worker.py"
 
 
 def test_the_script_imports_nothing_from_dream():
@@ -326,9 +327,9 @@ def test_api_model3d_bad_input(api, engine):
     assert api.post("/model3d", json={}).status_code == 400
     assert api.post("/model3d", json={"image_path": "/x.png",
                                       "description": "a fox"}).status_code == 400
-    engine.settings.trellis_python = ""
+    engine.settings.model3d_model = ""
     reply = api.post("/model3d", json={"image_path": "/x.png"})
-    assert reply.status_code == 400 and "DREAM_3D_PYTHON" in reply.text
+    assert reply.status_code == 400 and "DREAM_3D_MODEL" in reply.text
 
 
 # -- the command line ---------------------------------------------------------
@@ -405,7 +406,7 @@ def test_mcp_generate_3d_model():
     tool = next(t for t in asyncio.run(server.list_tools())
                 if t.name == "generate_3d_model")
     assert "end your turn" in tool.description
-    assert "TRELLIS.2" in tool.description
+    assert "Pixal3D" in tool.description
     res = asyncio.run(server.call_tool("generate_3d_model", {"image_path": "/x.png"}))
     assert json.loads(res.content[0].text) == {"job_id": "new3d"}
     assert client.calls == [{"image_path": "/x.png", "from_job": "",

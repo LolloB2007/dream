@@ -74,7 +74,7 @@ MAX_REFERENCES = 10
 
 # How a worker is recognised by its command line after a crash.
 WORKER_SCRIPTS = (
-    "mflux_worker", "mflux_upscale_worker", "mflux_reference_worker", "trellis_worker"
+    "mflux_worker", "mflux_upscale_worker", "mflux_reference_worker", "pixal3d_worker"
 )
 
 # How often the processing thread polls oMLX and the worker. Kept small so the
@@ -400,7 +400,7 @@ class DreamEngine:
         seed: int | None = None,
         simulate: str = "",
     ) -> Job:
-        """Enqueue a 3D asset job (TRELLIS.2 image-to-3D).
+        """Enqueue a 3D asset job (Pixal3D image-to-3D).
 
         Exactly one input: an image file path, a finished Dream image job to
         chain from, or a description. A description starts the description-first
@@ -419,9 +419,10 @@ class DreamEngine:
                 "a 3D job takes exactly one input: an image path, a source "
                 "job, or a description"
             )
-        if not self.settings.trellis_python:
+        if not (self.settings.model3d_engine and self.settings.model3d_model):
             raise DreamError(
-                "3D generation is not configured; set DREAM_3D_PYTHON in .env"
+                "3D generation is not configured; set DREAM_3D_ENGINE and "
+                "DREAM_3D_MODEL in .env"
             )
         if seed is not None and not 0 <= seed < 2**63:
             raise DreamError(
@@ -1599,8 +1600,8 @@ class DreamEngine:
         """The 3D worker's spec, or the reason there is none.
 
         The source image is looked up now, not at submit: saving the source
-        moves its file. v1 parameters are constants (pipeline 512, texture
-        size 1024, sampler steps = the pipeline's default).
+        moves its file. Resolution and texture size are constants: 1024 is
+        the only resolution of the single-view model.
         """
         if job.input_image_path:
             src = job.input_image_path
@@ -1612,13 +1613,14 @@ class DreamEngine:
                 return {}, f"the image of job {job.source_job_id} is gone"
             src = src_job.path
         return {
+            "engine_path": self.settings.model3d_engine,
+            "model_path": self.settings.model3d_model,
             "input_image_path": src,
             "output_path": str(self.drafts_dir / f"{job.id}.glb"),
             "seed": job.seed,
-            "steps": None,
-            "pipeline_type": "512",
+            "resolution": 1024,
             "texture": job.texture,
-            "texture_size": 1024,
+            "texture_size": 2048,
             "simulate": job.simulate,
         }, ""
 

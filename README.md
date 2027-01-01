@@ -220,9 +220,10 @@ your own instruction for the edit.
 ## 3D assets
 
 `dream model3d` turns one image into a textured 3D asset (a GLB) with
-TRELLIS.2, run by the `trellis-silicon` Apple Silicon port. Set
-`DREAM_3D_PYTHON` to the trellis-silicon venv's Python; without it, 3D
-requests are refused. Exactly one input is required:
+[Pixal3D](https://github.com/TencentARC/Pixal3D), run by the `pixal3d.cpp`
+engine. Set `DREAM_3D_ENGINE` and `DREAM_3D_MODEL`; without them, 3D requests
+are refused. [docs/3D.md](docs/3D.md) explains the installation, good input
+pictures and the limits. Exactly one input is required:
 
 - `--image <path>` — an image file on disk. It must exist and is only read.
 - `--from-job <id>` — a finished Dream image job to chain from.
@@ -238,10 +239,10 @@ asset is written as `<job-id>.glb` and saved like any other draft.
   same text-only policy as reference jobs, documented rather than hidden.
 - No prompt model is loaded for a 3D job; the chat LLM is freed for the asset
   and restored afterwards, exactly like an image.
-- TRELLIS.2 generates in one blocking call, so there is no step count: `watch`
-  shows how long it has been running. A cancel cannot interrupt the generation
-  and is force-killed shortly after.
-- Pipeline 512, texture size 1024 and the sampler default are fixed in v1.
+- `watch` counts the steps of all passes together. After the last step the
+  engine still cleans the mesh and bakes the texture, which takes a while.
+- A cancel stops the engine at once.
+- Resolution (1024) and texture size (2048) are fixed.
 
 ## Configuration
 
@@ -261,7 +262,8 @@ asset is written as `<job-id>.glb` and saved like any other draft.
 that writes prompts; when empty, `DREAM_OMLX_MODEL` writes them),
 `DREAM_API_TOKEN`, `DREAM_API_PORT`, `DREAM_MFLUX_PYTHON`,
 `DREAM_MODEL_PATH`, `DREAM_TURBO_ADAPTER`, `DREAM_UPSCALE_MODEL` (optional),
-`DREAM_3D_PYTHON` (optional: the trellis-silicon venv's Python, for 3D assets),
+`DREAM_3D_ENGINE` and `DREAM_3D_MODEL` (optional: the pixal3d.cpp binary and its
+weights folder, for 3D assets),
 `DREAM_OUTPUT_DIR`,
 `DREAM_STATE_DIR`, `DREAM_HOOK`.
 

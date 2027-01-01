@@ -205,16 +205,13 @@ def cmd_serve(args) -> int:
         settings.mflux_python,
         worker_script=Path(__file__).parent / "mflux_reference_worker.py",
     )
-    # The 3D engine is optional: only built when DREAM_3D_PYTHON is set. A
-    # cancel cannot interrupt the blocking generate_glb call, so a stuck worker
-    # is force-killed after kill_after (docs/3d-asset-plan.md §6.4).
-    model3d_worker = None
-    if settings.trellis_python:
-        model3d_worker = WorkerLauncher(
-            settings.trellis_python,
-            worker_script=Path(__file__).parent / "trellis_worker.py",
-            kill_after=15.0,
-        )
+    # The 3D worker only starts the pixal3d.cpp binary, so Dream's own Python
+    # runs it. Without the engine or its weights, 3D requests are refused.
+    model3d_worker = WorkerLauncher(
+        sys.executable,
+        worker_script=Path(__file__).parent / "pixal3d_worker.py",
+        kill_after=15.0,
+    )
     engine = DreamEngine(
         settings, omlx=omlx, worker=worker, prompt_writer=prompt_writer,
         upscaler=upscaler, reference_worker=reference_worker,

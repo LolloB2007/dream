@@ -237,32 +237,20 @@ def test_ask_questions_defaults_and_overrides(tmp_path):
     assert s.prompt_writer.ask_system_prompt == "ask me things"
 
 
-def test_trellis_python_setting(tmp_path, monkeypatch):
-    # DREAM_3D_PYTHON is optional (3D is a separate engine). When set it lands
-    # in Settings.trellis_python; when absent or empty the field is "". The
+def test_model3d_settings(tmp_path, monkeypatch):
+    # Both are optional (3D is a separate engine): absent or empty is "". The
     # process environment overrides the .env file like every other key.
-    env_file, config_file = _write(
-        tmp_path, env=MINIMAL_ENV + "DREAM_3D_PYTHON=/opt/trellis/.venv/bin/python\n"
-    )
-    s = load_settings(env_file=env_file, config_file=config_file)
-    assert s.trellis_python == "/opt/trellis/.venv/bin/python"
-
-    # Absent -> ""
     env_file, config_file = _write(tmp_path)
     s = load_settings(env_file=env_file, config_file=config_file)
-    assert s.trellis_python == ""
+    assert (s.model3d_engine, s.model3d_model) == ("", "")
 
-    # Empty -> ""
     env_file, config_file = _write(
-        tmp_path, env=MINIMAL_ENV + "DREAM_3D_PYTHON=\n"
+        tmp_path,
+        env=MINIMAL_ENV + "DREAM_3D_ENGINE=/opt/trellis-cli\nDREAM_3D_MODEL=/opt/w\n",
     )
     s = load_settings(env_file=env_file, config_file=config_file)
-    assert s.trellis_python == ""
+    assert (s.model3d_engine, s.model3d_model) == ("/opt/trellis-cli", "/opt/w")
 
-    # The process environment wins over the .env file.
-    monkeypatch.setenv("DREAM_3D_PYTHON", "/env/trellis/bin/python")
-    env_file, config_file = _write(
-        tmp_path, env=MINIMAL_ENV + "DREAM_3D_PYTHON=/file/trellis/bin/python\n"
-    )
+    monkeypatch.setenv("DREAM_3D_MODEL", "/env/w")
     s = load_settings(env_file=env_file, config_file=config_file)
-    assert s.trellis_python == "/env/trellis/bin/python"
+    assert (s.model3d_engine, s.model3d_model) == ("/opt/trellis-cli", "/env/w")

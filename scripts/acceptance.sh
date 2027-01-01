@@ -486,8 +486,8 @@ if [ "$J_STATE" = "done" ] && [ -f "$J_PATH" ] && [ -n "${DREAM_UPSCALE_MODEL:-}
   fi
 fi
 
-if [ "$J_STATE" = "done" ] && [ -f "$J_PATH" ] && [ -n "${DREAM_3D_PYTHON:-}" ]; then
-  if ask "make a 3D asset from this image too (TRELLIS.2, a few minutes)? [y/N]"; then
+if [ "$J_STATE" = "done" ] && [ -f "$J_PATH" ] && [ -n "${DREAM_3D_ENGINE:-}" ]; then
+  if ask "make a 3D asset from this image too (Pixal3D, several minutes)? [y/N]"; then
     run_model3d
   fi
 fi
