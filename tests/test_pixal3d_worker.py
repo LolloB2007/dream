@@ -72,6 +72,17 @@ def engine(tmp_path):
     return path
 
 
+def fake_swift(engine: Path, code: int) -> str:
+    """A stand-in for swift that cuts out the object, or finds none."""
+    path = engine.parent / "swift"
+    path.write_text(
+        f'#!/bin/sh\n[ {code} = 0 ] && echo cut > "$3"\necho "$1" > "$0.ran"\n'
+        f'echo "no object was found" >&2\nexit {code}\n'
+    )
+    path.chmod(0o755)
+    return str(path)
+
+
 def spec_for(engine: Path, tmp_path: Path, **overrides) -> Path:
     spec = {
         "engine_path": str(engine),
@@ -150,6 +161,24 @@ def test_the_background_is_removed_first(engine, tmp_path):
     assert "--no-texture" not in make
     # A silent fall back to the processor would take hours.
     assert "--require-gpu" in cut and "--require-gpu" in make
+
+
+def test_macos_cuts_the_object_out_when_it_can(engine, tmp_path):
+    code, _ = run(spec_for(engine, tmp_path, swift_path=fake_swift(engine, 0)))
+    assert code == 0
+    (make,) = calls(engine)  # BiRefNet was not needed
+    assert make[make.index("--sv-image") + 1].endswith("/cutout.png")
+    script = (engine.parent / "swift.ran").read_text().strip()
+    assert Path(script) == SCRIPT.with_name("cutout.swift") and Path(script).is_file()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_birefnet_takes_over_when_macos_cannot(engine, tmp_path, missing):
+    swift = "/nowhere/swift" if missing else fake_swift(engine, 3)
+    code, events = run(spec_for(engine, tmp_path, swift_path=swift))
+    assert code == 0
+    assert "--bg-only" in calls(engine)[0]
+    assert any("BiRefNet" in e.get("message", "") for e in events)
 
 
 def test_progress_counts_over_all_passes(engine, tmp_path):

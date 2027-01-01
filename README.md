@@ -240,7 +240,8 @@ asset is written as `<job-id>.glb` and saved like any other draft.
 - No prompt model is loaded for a 3D job; the chat LLM is freed for the asset
   and restored afterwards, exactly like an image.
 - `watch` counts the steps of all passes together. After the last step the
-  engine still cleans the mesh and bakes the texture, which takes a while.
+  engine still cleans the mesh and bakes the texture.
+- It is slow: a detailed building took 17 minutes on a base M5.
 - A cancel stops the engine at once.
 - Resolution (1024) and texture size (2048) are fixed.
 

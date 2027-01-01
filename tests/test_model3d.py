@@ -132,6 +132,7 @@ def test_model3d_spec_fields(engine, img_file):
     assert spec["seed"] == 7
     assert spec["engine_path"] == "/fake/trellis-cli"
     assert spec["model_path"] == "/fake/weights"
+    assert spec["swift_path"] == "/usr/bin/swift"
     assert spec["resolution"] == 1024
     assert spec["texture"] is True
     assert spec["texture_size"] == 2048

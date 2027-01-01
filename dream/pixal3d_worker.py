@@ -9,14 +9,17 @@ through the spec file (argv[1]) and the JSON lines it writes to stdout.
 
 Protocol (docs/PLAN.md §7, mirrored in dream/worker.py):
 
-* reads one JSON spec file: ``engine_path``, ``model_path``,
+* reads one JSON spec file: ``engine_path``, ``model_path``, ``swift_path``,
   ``input_image_path``, ``output_path``, ``seed``, ``resolution``,
   ``texture``, ``texture_size``;
 * writes JSON lines to stdout: ``progress``, ``log``, ``done``, ``error``;
 * exits 0 on success, non-zero on failure.
 
-Two engine runs make one asset: BiRefNet cuts the object out of its
-background, then Pixal3D's single-view pipeline makes the textured mesh.
+Two steps make one asset: the object is cut out of its background, then
+Pixal3D's single-view pipeline makes the textured mesh. macOS's own Vision
+framework does the cutting in about a second (cutout.swift). When it finds no
+object, the engine's BiRefNet takes over; part of that runs on the processor
+on a Mac, so it needs a minute or two.
 
 Safety rails:
 
@@ -119,7 +122,7 @@ class Progress:
 
 
 def run_engine(command: list[str], progress: Progress | None = None) -> int:
-    """Run the engine once. Returns its peak memory in bytes; raises on failure."""
+    """Run one tool to its end. Returns its peak memory in bytes; raises on failure."""
     global _engine
     if _cancelled:
         raise InterruptedError
@@ -166,9 +169,31 @@ def run_engine(command: list[str], progress: Progress | None = None) -> int:
         raise InterruptedError
     if code != 0:
         raise RuntimeError(
-            f"the 3D engine exited with code {code}:\n" + "\n".join(tail)
+            f"{Path(command[0]).name} exited with code {code}:\n" + "\n".join(tail)
         )
     return peak
+
+
+def cut_out(base: list[str], swift: str, image: str, scratch: Path) -> tuple[Path, int]:
+    """Cut the object out of its background. Returns the cutout and the peak memory."""
+    emit({"type": "log", "message": "cutting the object out of its background"})
+    cutout = scratch / "cutout.png"
+    if swift:
+        script = Path(__file__).with_name("cutout.swift")
+        try:
+            peak = run_engine([swift, str(script), image, str(cutout)])
+            if cutout.is_file():
+                return cutout, peak
+        except (RuntimeError, OSError) as exc:
+            emit({"type": "log", "message": f"trying BiRefNet instead: {exc}"})
+    # The engine derives the name input_cutout.png from its output name.
+    peak = run_engine(
+        [*base, "--image", image, "--output", str(scratch / "input.glb"), "--bg-only"]
+    )
+    cutout = scratch / "input_cutout.png"
+    if not cutout.is_file():
+        raise RuntimeError("the background could not be removed from the image")
+    return cutout, peak
 
 
 def check_glb(path: Path, texture: bool) -> tuple[int, int]:
@@ -219,15 +244,9 @@ def main() -> int:
         scratch = Path(tempfile.mkdtemp(prefix=f".{output.stem}-", dir=output.parent))
         base = [spec["engine_path"], "--models", spec["model_path"], "--require-gpu"]
 
-        emit({"type": "log", "message": "cutting the object out of its background"})
-        cutout_run = scratch / "input.glb"  # the engine derives input_cutout.png
-        peak = run_engine(
-            [*base, "--image", spec["input_image_path"], "--output", str(cutout_run),
-             "--bg-only"]
+        cutout, peak = cut_out(
+            base, spec.get("swift_path", ""), spec["input_image_path"], scratch
         )
-        cutout = scratch / "input_cutout.png"
-        if not cutout.is_file():
-            raise RuntimeError("the background could not be removed from the image")
 
         emit({"type": "log", "message": "making the 3D asset"})
         made = scratch / "asset.glb"

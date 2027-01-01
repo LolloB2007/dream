@@ -72,6 +72,9 @@ MAX_FACTOR = 4
 # How many reference images MFlux's edit pipeline accepts (its MAX_REFERENCES).
 MAX_REFERENCES = 10
 
+# Runs dream/cutout.swift; part of the Xcode Command Line Tools.
+SWIFT = "/usr/bin/swift"
+
 # How a worker is recognised by its command line after a crash.
 WORKER_SCRIPTS = (
     "mflux_worker", "mflux_upscale_worker", "mflux_reference_worker", "pixal3d_worker"
@@ -1615,6 +1618,7 @@ class DreamEngine:
         return {
             "engine_path": self.settings.model3d_engine,
             "model_path": self.settings.model3d_model,
+            "swift_path": SWIFT,
             "input_image_path": src,
             "output_path": str(self.drafts_dir / f"{job.id}.glb"),
             "seed": job.seed,
