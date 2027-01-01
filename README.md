@@ -1,12 +1,20 @@
 # Dream
 
-Local image generation with MFlux (Qwen-Image-2.1 / "Omni") on macOS.
+Local images and 3D models on macOS: pictures with MFlux (Qwen-Image-2.1 /
+"Omni"), textured 3D assets with Pixal3D.
 
-Dream makes images one at a time, freeing the memory of the chat LLM (served
-by oMLX) before each image and
-restoring exactly the models that were loaded before. On a Mac the chat LLM
-and the image model compete for the same unified memory; Dream unloads the
-LLM, generates one image in its own process, then puts the LLM back.
+| You want | Command |
+| --- | --- |
+| an image from a description or a finished prompt | `dream submit` |
+| an image made from your own pictures | [`dream reference`](#reference-images) |
+| a larger version, 2x to 4x | [`dream upscale`](#upscaling) |
+| a textured 3D model (GLB) from a picture or a description | [`dream model3d`](#3d-assets) |
+| that model with exactly the number of polygons you choose | [`dream model3d --polygons N`](#choosing-the-number-of-polygons) |
+
+Dream runs one job at a time. On a Mac the chat LLM (served by oMLX) and the
+image or 3D model compete for the same unified memory, so Dream unloads the
+LLM, does the job in its own process, then loads exactly the models that were
+there before.
 
 It exposes an HTTP API, a command line and an MCP server.
 
@@ -94,6 +102,12 @@ fails open: the job proceeds from the description alone.
   silently applies only part of the turbo adapter).
 - Model weights: the Omni / Qwen-Image model directory and the turbo adapter
   safetensors. Dream does not include or download weights.
+- Optional, each for one feature:
+  - upscaling: the SeedVR2 7B weights ([Upscaling](#upscaling));
+  - 3D assets: the `pixal3d.cpp` engine and the Pixal3D weights
+    ([docs/3D.md](docs/3D.md));
+  - choosing the number of polygons: the `hullyeah` binary with Dream's patch
+    ([docs/3D.md](docs/3D.md#reducing-polygons-optional)).
 
 ## Install
 
@@ -234,18 +248,6 @@ pictures and the limits. Exactly one input is required:
 `--no-texture` skips the texture bake for a fast geometry-only draft. The
 asset is written as `<job-id>.glb` and saved like any other draft.
 
-`--polygons N` gives you the asset with N triangles (100 to 200,000), textures
-included. The full model is kept next to it, so another number takes seconds
-instead of a new generation:
-
-```sh
-dream model3d --image house.png --polygons 600       # the asset, with 600 triangles
-dream model3d --from-job <that job> --polygons 150   # the same model, smaller
-```
-
-This needs `DREAM_3D_REDUCER`, the `hullyeah` binary
-([docs/3D.md](docs/3D.md#reducing-polygons-optional)).
-
 - The input image is never judged by the content rule (it carries no text); a
   `--description` is judged through the image job's normal path. This is the
   same text-only policy as reference jobs, documented rather than hidden.
@@ -255,7 +257,29 @@ This needs `DREAM_3D_REDUCER`, the `hullyeah` binary
   engine still cleans the mesh and bakes the texture.
 - It is slow: a detailed building took 17 minutes on a base M5.
 - A cancel stops the engine at once.
-- Resolution (1024) and texture size (2048) are fixed.
+- The engine's resolution (1024) and texture size (2048) are fixed.
+
+### Choosing the number of polygons
+
+The engine makes very dense models: a cathedral came out at 995,060 triangles.
+`--polygons N` gives you the asset with N triangles instead (100 to 200,000),
+with the colours, roughness and metalness baked onto the smaller model:
+
+```sh
+dream model3d --image house.png --polygons 600       # the asset, with 600 triangles
+dream model3d --from-job <that job> --polygons 150   # the same model, smaller
+```
+
+- The full model is kept next to the small one, so another number takes
+  seconds, not a new generation. The cathedral took 24 seconds for 12,000
+  triangles and 7 for 400, on a base M5.
+- The outer surface is rebuilt before it is simplified, so the result is one
+  clean shell. Parts inside the model that nobody can see are lost.
+- Fine detail goes first. At a few hundred triangles a building keeps its
+  outline, and the texture does the rest.
+- Over HTTP and MCP the same option is called `polygons`.
+- It needs `DREAM_3D_REDUCER`, the `hullyeah` binary
+  ([docs/3D.md](docs/3D.md#reducing-polygons-optional)).
 
 ## Configuration
 
@@ -319,6 +343,8 @@ set, it then offers to upscale that image and checks the result.
 
 ## Documentation
 
+- `docs/3D.md` — 3D assets: installing the engine and the polygon reducer, good
+  input pictures, limits.
 - `docs/PLAN.md` — the build plan and its status.
 - `docs/OMLX-NOTES.md` — oMLX findings (active requests, unload semantics)
   with source locations.
